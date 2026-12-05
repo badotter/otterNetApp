@@ -6,13 +6,38 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.1.0">
+    <meta name="version" content="1.1.1">
     <link rel="stylesheet" href="css/style.css">
+    <script>
+        // Show any JavaScript error on the page itself, since phones have no dev console.
+        (function () {
+            function show(msg) {
+                var box = document.getElementById("error-box");
+                if (!box) { document.addEventListener("DOMContentLoaded", function () { show(msg); }); return; }
+                box.hidden = false;
+                var div = document.createElement("div");
+                div.textContent = msg;
+                box.appendChild(div);
+            }
+            window.otterShowError = show;
+            window.addEventListener("error", function (e) {
+                if (e.target && e.target.tagName === "SCRIPT") show("Failed to load script: " + e.target.src);
+                else show("Error: " + e.message + (e.filename ? " (" + e.filename + ":" + e.lineno + ")" : ""));
+            }, true);
+            window.addEventListener("unhandledrejection", function (e) {
+                show("Unhandled error: " + (e.reason && e.reason.message ? e.reason.message : e.reason));
+            });
+            window.addEventListener("load", function () {
+                if (!window.__otterAppLoaded) show("js/app.js did not run. Check that it exists next to index.html in a js/ folder, and that the page is opened over https:// (not file://).");
+            });
+        })();
+    </script>
 </head>
 <body>
     <div id="app">
+        <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version"></span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.1.1</span></h1>
             <div id="connection-status" class="disconnected">Disconnected</div>
         </header>
 
@@ -43,7 +68,7 @@
         </main>
     </div>
 
-    <script type="module" src="js/app.js"></script>
+    <script src="js/app.js?v=1.1.1"></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {

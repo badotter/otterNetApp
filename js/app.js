@@ -9,9 +9,13 @@
 //
 // meshtastic-protobufs.js is a local bundle of @bufbuild/protobuf + @meshtastic/protobufs,
 // so the app needs no CDN and works offline. Keep it in the same folder as this file.
-import { create, toBinary, fromBinary, Mesh, Portnums } from "./meshtastic-protobufs.js";
+// It's loaded with a dynamic import() so that if it's missing, the page says so instead
+// of silently doing nothing.
 
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.1.1";
+const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
+let create, toBinary, fromBinary, Mesh, Portnums;
+window.__otterAppLoaded = true;
 
 const MESH_SERVICE = "6ba1b218-15a8-461f-9fa8-5dcae273eafd";
 const TORADIO_UUID = "f75c76d2-129e-4dad-a1dd-7866124401e7";
@@ -51,6 +55,7 @@ const updateStatus = (status, message = "") => {
     else if (status === "Disconnected" || status === "Error") statusEl.className = "disconnected";
     else statusEl.className = "";
     if (message) log(`[Status] ${message}`);
+    if (status === "Error" && message && window.otterShowError) window.otterShowError(message);
 };
 
 const nodeId = (num) => "!" + (num >>> 0).toString(16).padStart(8, "0");
@@ -286,12 +291,28 @@ async function sendText() {
 // ---------- UI wiring ----------
 
 versionEl.textContent = `v${APP_VERSION}`;
-log("App initialized. Checking Web Bluetooth support...");
-if (!("bluetooth" in navigator)) {
-    updateStatus("Unsupported", "Web Bluetooth is not supported in this browser. Use Chrome or Edge over HTTPS or localhost.");
+log(`otterNet v${APP_VERSION} loaded from ${location.origin}`);
+if (location.protocol === "file:") {
+    updateStatus("Error", "The page was opened as a file (file://). Serve it from a web server over https:// instead, e.g. GitHub Pages or Netlify.");
+    connectBtn.disabled = true;
+} else if (!window.isSecureContext) {
+    updateStatus("Error", `This page isn't a secure context (${location.protocol}//${location.host}). Web Bluetooth only works over https:// or on localhost.`);
+    connectBtn.disabled = true;
+} else if (!("bluetooth" in navigator)) {
+    updateStatus("Unsupported", "Web Bluetooth is not available in this browser. On Android use Chrome (not Firefox, Samsung Internet or an in-app browser).");
     connectBtn.disabled = true;
 } else {
-    updateStatus("Disconnected", "Web Bluetooth detected. Ready to connect.");
+    updateStatus("Disconnected", "Web Bluetooth detected. Loading protobuf library...");
+    connectBtn.disabled = true;
+    import(LIB_URL)
+        .then((m) => {
+            ({ create, toBinary, fromBinary, Mesh, Portnums } = m);
+            log("Protobuf library loaded. Ready to connect.");
+            connectBtn.disabled = false;
+        })
+        .catch((err) => {
+            updateStatus("Error", `Could not load ${LIB_URL}. Put meshtastic-protobufs.js in the same folder as app.js. (${err.message})`);
+        });
 }
 
 connectBtn.addEventListener("click", connect);

@@ -158,3 +158,27 @@ button.secondary {
     padding: 10px 8px;
     color: #888;
 }
+
+#error-box {
+    margin-bottom: 20px;
+    padding: 12px 16px;
+    background-color: #3a1218;
+    border: 1px solid #cf6679;
+    border-radius: 8px;
+    color: #ffb4c0;
+    font-family: "Courier New", Courier, monospace;
+    font-size: 0.85em;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+#error-box[hidden] {
+    display: none;
+}
+
+h1 .version {
+    font-size: 0.5em;
+    font-weight: normal;
+    color: #888;
+    margin-left: 6px;
+}
