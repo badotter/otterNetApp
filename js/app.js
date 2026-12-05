@@ -1,3 +1,4 @@
+const APP_VERSION = "1.0.1";
 const connectBtn = document.getElementById('connect-btn');
 const statusEl = document.getElementById('connection-status');
 const outputLog = document.getElementById('output-log');
