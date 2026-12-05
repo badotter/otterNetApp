@@ -28,7 +28,6 @@ const updateStatus = (status, message = "") => {
     if (message) log(`[Status] ${message}`);
 };
 
-// Check for Web Bluetooth support on load
 window.onload = () => {
     log("App initialized. Checking Web Bluetooth support...");
     if (!('bluetooth' in navigator)) {
@@ -43,17 +42,14 @@ connectBtn.addEventListener('click', async () => {
     log("Connect button clicked.");
     try {
         updateStatus('Connecting...', 'Requesting device...');
-        log("Requesting Bluetooth device...");
         
-        // Filter for common Heltec/Bluetooth serial devices
-        // We use a name prefix filter and a service UUID for the Nordic UART Service (NUS)
+        // We use a broad name filter so we don't miss the device
         device = await navigator.bluetooth.requestDevice({
             filters: [
                 { namePrefix: 'Heltec' },
-                { namePrefix: 'Meshtastic' },
-                { services: ['6e400001-b5a3-483e-a1f7-10c999222893'] }
+                { namePrefix: 'Meshtastic' }
             ],
-            optionalServices: ['6e400001-b5a3-483e-a1f7-10c999222893']
+            optionalServices: [] // Leave empty to allow discovery of all services
         });
 
         log(`Device selected: ${device.name}`);
@@ -61,34 +57,55 @@ connectBtn.addEventListener('click', async () => {
         server = await device.gatt.connect();
         log("Connected to GATT server.");
 
-        // Nordic UART Service UUID
-        const NUS_SERVICE_UUID = '6e400001-b5a3-483e-a1f7-10c999222893';
-        const service = await server.getPrimaryService(NUS_SERVICE_UUID);
-        
-        // Characteristic UUIDs for NUS
-        // TX (Write) is usually 0x2802, RX (Notify) is 0x2803
-        txCharacteristic = await service.getCharacteristic('6e400001-b5a3-0000-b5a3-000000000000'); 
-        rxCharacteristic = await service.getCharacteristic('6e400001-b5a3-0000-b5a3-000000000001');
+        // Auto-discovery: Find the first service that looks like a serial port
+        const services = await server.getPrimaryServices();
+        let foundService = null;
 
-        log("Found UART characteristics.");
+        log(`Found ${services.length} primary services. Searching for Serial...`);
 
-        // Setup notifications for RX (reading data)
-        await rxCharacteristic.startNotifications();
-        rxCharacteristic.addEventListener('characteristicvaluechanged', (event) => {
-            const value = new TextDecoder().decode(event.target.value);
-            if (value.trim().length > 0) {
-                log(value);
+        for (const service of services) {
+            try {
+                const characteristics = await service.getCharacteristics();
+                const hasWrite = characteristics.some(c => c.properties.write || c.properties.writeWithoutResponse);
+                const hasNotify = characteristics.some(c => c.properties.notify);
+
+                if (hasWrite && hasNotify) {
+                    foundService = service;
+                    break;
+                }
+            } catch (e) {
+                // Some services might not be accessible, skip them
             }
-        });
+        }
 
-        log("Notifications started. Receiving data...");
-        
-        updateStatus('Connected', 'Connected via Bluetooth.');
-        connectBtn.disabled = true;
-        commandInput.disabled = false;
-        sendBtn.disabled = false;
+        if (foundService) {
+            const characteristics = await foundService.getCharacteristics();
+            // Pick the write characteristic
+            txCharacteristic = characteristics.find(c => c.properties.write || c.properties.writeWithoutResponse);
+            // Pick the notify characteristic
+            rxCharacteristic = characteristics.find(c => c.properties.notify);
 
-        // Handle unexpected disconnection
+            log("Serial service identified automatically.");
+            
+            await rxCharacteristic.startNotifications();
+            rxCharacteristic.addEventListener('characteristicvaluechanged', (event) => {
+                const value = new TextDecoder().decode(event.target.value);
+                if (value.trim().length > 0) {
+                    log(value);
+                }
+            });
+
+            log("Notifications started. Receiving data...");
+            updateStatus('Connected', 'Connected via Bluetooth.');
+            connectBtn.disabled = true;
+            commandInput.disabled = false;
+            sendBtn.disabled = false;
+        } else {
+            log("Could not automatically find a Serial service. Logging all service UUIDs for debug:");
+            services.forEach(s => log(`Service: ${s.uuid}`));
+            updateStatus('Error', 'Serial service not found.');
+        }
+
         device.addEventListener('gattserverdisconnected', onDisconnected);
 
     } catch (err) {
@@ -117,7 +134,6 @@ sendBtn.addEventListener('click', async () => {
         const encoder = new TextEncoder();
         const data = encoder.encode(msg + '\n');
         
-        // Write data to the TX characteristic
         await txCharacteristic.writeValue(data);
         
         log(`Sent: ${msg}`);
@@ -133,7 +149,6 @@ commandInput.addEventListener('keypress', (e) => {
     }
 });
 
-// Clear log button
 const clearBtn = document.createElement('button');
 clearBtn.textContent = "Clear Log";
 clearBtn.style.marginTop = "10px";
