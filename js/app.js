@@ -49,7 +49,13 @@ connectBtn.addEventListener('click', async () => {
                 { namePrefix: 'Heltec' },
                 { namePrefix: 'Meshtastic' }
             ],
-            optionalServices: [] // Leave empty to allow discovery of all services
+            optionalServices: [
+    '6ba1b218-15a8-461f-9fa8-5dcae273eafd', // Mesh Service
+    'f75c76d2-129e-4dad-a1dd-7866124401e7', // ToRadio
+    '2c55e69e-4993-11ed-b878-0242ac120002', // FromRadio
+    'ed9da18c-a800-4f66-a670-aa7547e34453', // FromNum
+    '5a3d6e49-06e6-4423-9944-e9de8cdf9547'  // LogRadio
+]
         });
 
         log(`Device selected: ${device.name}`);
