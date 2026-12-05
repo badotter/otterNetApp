@@ -17,6 +17,83 @@ const log = (msg) => {
     outputLog.scrollTop = outputLog.scrollHeight;
 };
 
+/**
+ * Helper to read a varint from a Uint8Array at a specific offset.
+ * Returns the value and the number of bytes read.
+ */
+function readVarint(buffer, offset) {
+    let value = 0;
+    let shift = 0;
+    let bytesRead = 0;
+    while (true) {
+        const byte = buffer[offset + bytesRead];
+        value |= (byte & 0x7F) << shift;
+        bytesRead++;
+        if ((byte & 0x80) === 0) break;
+        shift += 7;
+    }
+    return { value, bytesRead };
+}
+
+/**
+ * Parses a Meshtastic Data protobuf envelope.
+ * Returns { portnum, payload, want_response, dest, source }
+ */
+function parseDataPacket(buffer) {
+    let offset = 0;
+    const result = {};
+
+    while (offset < buffer.length) {
+        const tag = buffer[offset];
+        const fieldNumber = tag >> 3;
+        const wireType = tag & 0x07;
+        offset++;
+
+        if (fieldNumber === 1) { // portnum
+            const { value, bytesRead } = readVarint(buffer, offset);
+            result.portnum = value;
+            offset += bytesRead;
+        } else if (fieldNumber === 2) { // payload
+            const length = (buffer[offset] << 8) | buffer[offset + 1];
+            offset += 2;
+            result.payload = buffer.slice(offset, offset + length);
+            offset += length;
+        } else if (fieldNumber === 3) { // want_response
+            const { value, bytesRead } = readVarint(buffer, offset);
+            result.want_response = value !== 0;
+            offset += bytesRead;
+        } else if (fieldNumber === 4) { // dest
+            const { value, bytesRead } = readVarint(buffer, offset);
+            result.dest = value;
+            offset += bytesRead;
+        } else if (fieldNumber === 5) { // source
+            const { value, bytesRead } = readVarint(buffer, offset);
+            result.source = value;
+            offset += bytesRead;
+        } else {
+            // Skip unknown fields
+            if (wireType === 0) {
+                const { bytesRead } = readVarint(buffer, offset);
+                offset += bytesRead;
+            } else {
+                const length = (buffer[offset] << 8) | buffer[offset + 1];
+                offset += 2 + length;
+            }
+        }
+    }
+    return result;
+}
+
+/**
+ * Parses the NodeInfo payload to extract the Node Number.
+ * Port 4 messages contain a NodeInfo message.
+ */
+function parseNodeInfo(payload) {
+    // In the NodeInfo message, the 'num' field is the first field (varint).
+    const { value: nodeNum, bytesRead } = readVarint(payload, 0);
+    return nodeNum;
+}
+
 const updateStatus = (status, message = "") => {
     statusEl.textContent = status;
     if (status === 'Connected') {
@@ -96,9 +173,26 @@ connectBtn.addEventListener('click', async () => {
             
             await rxCharacteristic.startNotifications();
             rxCharacteristic.addEventListener('characteristicvaluechanged', (event) => {
-                const value = new TextDecoder().decode(event.target.value);
-                if (value.trim().length > 0) {
-                    log(value);
+                const buffer = new Uint8Array(event.target.value);
+                const data = parseDataPacket(buffer);
+
+                if (data && data.portnum === 4) {
+                    const nodeNum = parseNodeInfo(data.payload);
+                    log(`[Node Info] Found Node #${nodeNum}`);
+                } else if (data && data.portnum === 1) {
+                    // You can also log text messages here later
+                    const decoder = new TextDecoder();
+                    log(`[Text Msg] ${decoder.decode(data.payload)}`);
+                } else if (data && data.portnum === 6) {
+                    log(`[Admin] Received admin packet`);
+                } else {
+                    // Fallback for other data types or raw logs
+                    const decoder = new TextDecoder();
+                    const raw = decoder.decode(buffer);
+                    if (raw.trim().length > 0 && !raw.includes("Node Info")) {
+                        // Only log if it doesn't look like one of our handled types
+                        log(raw);
+                    }
                 }
             });
 
