@@ -12,7 +12,7 @@
 // It's loaded with a dynamic import() so that if it's missing, the page says so instead
 // of silently doing nothing.
 
-const APP_VERSION = "1.1.2";
+const APP_VERSION = "1.1.3";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -22,6 +22,8 @@ const TORADIO_UUID = "f75c76d2-129e-4dad-a1dd-7866124401e7";
 const FROMRADIO_UUID = "2c55e69e-4993-11ed-b878-0242ac120002";
 const FROMNUM_UUID = "ed9da18c-a800-4f66-a670-aa7547e34453";
 const BROADCAST_ADDR = 0xffffffff;
+// Special want_config_id for firmware 2.7+: send only node info.
+const NONCE_ONLY_NODES = 69421;
 
 const connectBtn = document.getElementById("connect-btn");
 const statusEl = document.getElementById("connection-status");
@@ -173,6 +175,7 @@ function handleFromRadio(msg) {
             break;
 
         case "nodeInfo":
+            if (!myNodeNum) myNodeNum = v.value.num;
             nodes.set(v.value.num, v.value);
             renderNodes();
             break;
@@ -197,7 +200,8 @@ function handleFromRadio(msg) {
             break;
 
         default:
-            // config, moduleConfig, channel, queueStatus, etc. Not needed for the node list.
+            // Not needed for the node list, but logged so we can see the last thing before a disconnect.
+            log(`Received ${v.case}${v.value?.payloadVariant?.case ? ` (${v.value.payloadVariant.case})` : ""}`);
             break;
     }
 }
@@ -259,8 +263,9 @@ async function connect() {
         await gattOp("subscribe fromNum", () => fromNum.startNotifications());
 
         nodes.clear();
-        renderNodes();
-        configId = crypto.getRandomValues(new Uint32Array(1))[0];
+        renderNodes();        
+        myNodeNum = 0;
+        configId = NONCE_ONLY_NODES; 
         updateStatus("Syncing...", "Requesting node list from radio...");
         await writeToRadio({ payloadVariant: { case: "wantConfigId", value: configId } });
         await drainFromRadio();
