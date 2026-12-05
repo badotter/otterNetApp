@@ -1,4 +1,4 @@
-const APP_VERSION = "1.0.1";
+const APP_VERSION = "1.0.4";
 const connectBtn = document.getElementById('connect-btn');
 const statusEl = document.getElementById('connection-status');
 const outputLog = document.getElementById('output-log');
@@ -141,35 +141,42 @@ connectBtn.addEventListener('click', async () => {
         server = await device.gatt.connect();
         log("Connected to GATT server.");
 
-        // Auto-discovery: Find the first service that looks like a serial port
+        const SERVICE_UUID = '6ba1b218-15a8-461f-9fa8-5dcae273eafd';
+        const TO_RADIO_UUID = 'f75c76d2-129e-4dad-a1dd-7866124401e7';
+        const FROM_RADIO_UUID = '2c55e69e-4993-11ed-b878-0242ac120002';
+        const FROM_NUM_UUID = 'ed9da18c-a800-4f66-a670-aa7547e34453';
+        const LOG_RADIO_UUID = '5a3d6e49-06e6-4423-9944-e9de8cdf9547';
+
+        log(`Searching for Meshtastic Service: ${SERVICE_UUID}...`);
         const services = await server.getPrimaryServices();
         let foundService = null;
 
-        log(`Found ${services.length} primary services. Searching for Serial...`);
-
         for (const service of services) {
-            try {
-                const characteristics = await service.getCharacteristics();
-                const hasWrite = characteristics.some(c => c.properties.write || c.properties.writeWithoutResponse);
-                const hasNotify = characteristics.some(c => c.properties.notify);
-
-                if (hasWrite && hasNotify) {
-                    foundService = service;
-                    break;
-                }
-            } catch (e) {
-                // Some services might not be accessible, skip them
+            if (service.uuid === SERVICE_UUID) {
+                foundService = service;
+                break;
             }
         }
 
         if (foundService) {
             const characteristics = await foundService.getCharacteristics();
-            // Pick the write characteristic
-            txCharacteristic = characteristics.find(c => c.properties.write || c.properties.writeWithoutResponse);
-            // Pick the notify characteristic
-            rxCharacteristic = characteristics.find(c => c.properties.notify);
+            
+            txCharacteristic = characteristics.find(c => c.uuid === TO_RADIO_UUID);
+            rxCharacteristic = characteristics.find(c => c.uuid === FROM_RADIO_UUID);
+            const fromNumChar = characteristics.find(c => c.uuid === FROM_NUM_UUID);
+            const logChar = characteristics.find(c => c.uuid === LOG_RADIO_UUID);
 
-            log("Serial service identified automatically.");
+            if (!txCharacteristic || !rxCharacteristic) {
+                log(`Error: Could not find required characteristics in service ${SERVICE_UUID}`);
+                log(`ToRadio: ${txCharacteristic ? 'Found' : 'NOT FOUND'}`);
+                log(`FromRadio: ${rxCharacteristic ? 'Found' : 'NOT FOUND'}`);
+                log(`FromNum: ${fromNumChar ? 'Found' : 'NOT FOUND'}`);
+                log(`LogRadio: ${logChar ? 'Found' : 'NOT FOUND'}`);
+                updateStatus('Error', 'Required characteristics missing.');
+                return;
+            }
+
+            log("Meshtastic Service and characteristics identified.");
             
             await rxCharacteristic.startNotifications();
             rxCharacteristic.addEventListener('characteristicvaluechanged', (event) => {
@@ -180,21 +187,28 @@ connectBtn.addEventListener('click', async () => {
                     const nodeNum = parseNodeInfo(data.payload);
                     log(`[Node Info] Found Node #${nodeNum}`);
                 } else if (data && data.portnum === 1) {
-                    // You can also log text messages here later
                     const decoder = new TextDecoder();
                     log(`[Text Msg] ${decoder.decode(data.payload)}`);
                 } else if (data && data.portnum === 6) {
                     log(`[Admin] Received admin packet`);
                 } else {
-                    // Fallback for other data types or raw logs
                     const decoder = new TextDecoder();
-                    const raw = decoder.decode(buffer);
-                    if (raw.trim().length > 0 && !raw.includes("Node Info")) {
-                        // Only log if it doesn't look like one of our handled types
-                        log(raw);
+                    try {
+                        const raw = decoder.decode(buffer);
+                        if (raw.trim().length > 0 && !raw.includes("Node Info")) {
+                            log(raw);
+                        }
+                    } catch (e) {
+                        // Handle binary data that can't be decoded as text
                     }
                 }
             });
+
+            if (fromNumChar) {
+                fromNumChar.addEventListener('characteristicvaluechanged', (event) => {
+                    log(`[FromNum Notification] Value: ${new Uint8Array(event.target.value).toString()}`);
+                });
+            }
 
             log("Notifications started. Receiving data...");
             updateStatus('Connected', 'Connected via Bluetooth.');
@@ -202,9 +216,9 @@ connectBtn.addEventListener('click', async () => {
             commandInput.disabled = false;
             sendBtn.disabled = false;
         } else {
-            log("Could not automatically find a Serial service. Logging all service UUIDs for debug:");
-            services.forEach(s => log(`Service: ${s.uuid}`));
-            updateStatus('Error', 'Serial service not found.');
+            log(`Could not find Meshtastic Service (${SERVICE_UUID}).`);
+            services.forEach(s => log(`Found Service: ${s.uuid}`));
+            updateStatus('Error', 'Meshtastic Service not found.');
         }
 
         device.addEventListener('gattserverdisconnected', onDisconnected);
