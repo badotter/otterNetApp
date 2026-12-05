@@ -6,31 +6,44 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-<meta name="version" content="1.0.1">
+    <meta name="version" content="1.1.0">
     <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
     <div id="app">
         <header>
-            <h1>otterNet v1.0.3</h1>
+            <h1>otterNet <span id="app-version"></span></h1>
             <div id="connection-status" class="disconnected">Disconnected</div>
         </header>
 
         <main>
             <section id="connection-area">
                 <button id="connect-btn">Connect to Heltec (Bluetooth)</button>
-                <p class="hint">Ensure your Heltec is in Bluetooth pairing mode and click the button.</p>
+                <p class="hint">Use Chrome or Edge. Disconnect the Meshtastic phone app first, since the radio accepts one Bluetooth client at a time. If the Heltec shows a PIN, enter it when asked.</p>
+                <button id="clear-btn" class="secondary">Clear Log</button>
+            </section>
+
+            <section id="nodes">
+                <h2>Nodes <span id="node-count" class="badge">0</span></h2>
+                <div class="table-wrap">
+                    <table id="node-table">
+                        <thead>
+                            <tr><th>ID</th><th>Short</th><th>Name</th><th>Hardware</th><th>Hops</th><th>SNR</th><th>Battery</th><th>Last heard</th></tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
             </section>
 
             <section id="terminal">
                 <div id="output-log"></div>
-                <input type="text" id="command-input" placeholder="Enter command..." disabled>
+                <input type="text" id="command-input" placeholder="Send a text message to the primary channel..." disabled>
                 <button id="send-btn" disabled>Send</button>
             </section>
         </main>
     </div>
 
-    <script src="js/app.js"></script>
+    <script type="module" src="js/app.js"></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {

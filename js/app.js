@@ -1,278 +1,305 @@
-const APP_VERSION = "1.0.4";
-const connectBtn = document.getElementById('connect-btn');
-const statusEl = document.getElementById('connection-status');
-const outputLog = document.getElementById('output-log');
-const commandInput = document.getElementById('command-input');
-const sendBtn = document.getElementById('send-btn');
+// otterNet Web Client: talks to a Meshtastic radio (Heltec V3) over Web Bluetooth.
+//
+// Flow (https://meshtastic.org/docs/development/device/client-api/):
+//   1. Connect, find the Meshtastic service and its toRadio / fromRadio / fromNum characteristics.
+//   2. Subscribe to fromNum. A notification there means "packets waiting on fromRadio".
+//   3. Write ToRadio { want_config_id } to toRadio. This asks the radio for its config and node DB.
+//   4. Read fromRadio repeatedly until it returns 0 bytes. Every read is one FromRadio protobuf.
+//   5. FromRadio.node_info entries are the node list. config_complete_id == our id means it's done.
+//
+// meshtastic-protobufs.js is a local bundle of @bufbuild/protobuf + @meshtastic/protobufs,
+// so the app needs no CDN and works offline. Keep it in the same folder as this file.
+import { create, toBinary, fromBinary, Mesh, Portnums } from "./meshtastic-protobufs.js";
+
+const APP_VERSION = "1.1.0";
+
+const MESH_SERVICE = "6ba1b218-15a8-461f-9fa8-5dcae273eafd";
+const TORADIO_UUID = "f75c76d2-129e-4dad-a1dd-7866124401e7";
+const FROMRADIO_UUID = "2c55e69e-4993-11ed-b878-0242ac120002";
+const FROMNUM_UUID = "ed9da18c-a800-4f66-a670-aa7547e34453";
+const BROADCAST_ADDR = 0xffffffff;
+
+const connectBtn = document.getElementById("connect-btn");
+const statusEl = document.getElementById("connection-status");
+const outputLog = document.getElementById("output-log");
+const commandInput = document.getElementById("command-input");
+const sendBtn = document.getElementById("send-btn");
+const nodeTableBody = document.querySelector("#node-table tbody");
+const nodeCountEl = document.getElementById("node-count");
+const versionEl = document.getElementById("app-version");
 
 let device;
-let server;
-let txCharacteristic;
-let rxCharacteristic;
+let toRadio;
+let fromRadio;
+let fromNum;
+let configId = 0;
+let myNodeNum = 0;
+let draining = false;
+let drainAgain = false;
+const nodes = new Map(); // node num -> NodeInfo
 
 const log = (msg) => {
-    const div = document.createElement('div');
+    const div = document.createElement("div");
     div.textContent = `> ${msg}`;
     outputLog.appendChild(div);
     outputLog.scrollTop = outputLog.scrollHeight;
 };
 
-/**
- * Helper to read a varint from a Uint8Array at a specific offset.
- * Returns the value and the number of bytes read.
- */
-function readVarint(buffer, offset) {
-    let value = 0;
-    let shift = 0;
-    let bytesRead = 0;
-    while (true) {
-        const byte = buffer[offset + bytesRead];
-        value |= (byte & 0x7F) << shift;
-        bytesRead++;
-        if ((byte & 0x80) === 0) break;
-        shift += 7;
-    }
-    return { value, bytesRead };
-}
-
-/**
- * Parses a Meshtastic Data protobuf envelope.
- * Returns { portnum, payload, want_response, dest, source }
- */
-function parseDataPacket(buffer) {
-    let offset = 0;
-    const result = {};
-
-    while (offset < buffer.length) {
-        const tag = buffer[offset];
-        const fieldNumber = tag >> 3;
-        const wireType = tag & 0x07;
-        offset++;
-
-        if (fieldNumber === 1) { // portnum
-            const { value, bytesRead } = readVarint(buffer, offset);
-            result.portnum = value;
-            offset += bytesRead;
-        } else if (fieldNumber === 2) { // payload
-            const length = (buffer[offset] << 8) | buffer[offset + 1];
-            offset += 2;
-            result.payload = buffer.slice(offset, offset + length);
-            offset += length;
-        } else if (fieldNumber === 3) { // want_response
-            const { value, bytesRead } = readVarint(buffer, offset);
-            result.want_response = value !== 0;
-            offset += bytesRead;
-        } else if (fieldNumber === 4) { // dest
-            const { value, bytesRead } = readVarint(buffer, offset);
-            result.dest = value;
-            offset += bytesRead;
-        } else if (fieldNumber === 5) { // source
-            const { value, bytesRead } = readVarint(buffer, offset);
-            result.source = value;
-            offset += bytesRead;
-        } else {
-            // Skip unknown fields
-            if (wireType === 0) {
-                const { bytesRead } = readVarint(buffer, offset);
-                offset += bytesRead;
-            } else {
-                const length = (buffer[offset] << 8) | buffer[offset + 1];
-                offset += 2 + length;
-            }
-        }
-    }
-    return result;
-}
-
-/**
- * Parses the NodeInfo payload to extract the Node Number.
- * Port 4 messages contain a NodeInfo message.
- */
-function parseNodeInfo(payload) {
-    // In the NodeInfo message, the 'num' field is the first field (varint).
-    const { value: nodeNum, bytesRead } = readVarint(payload, 0);
-    return nodeNum;
-}
-
 const updateStatus = (status, message = "") => {
     statusEl.textContent = status;
-    if (status === 'Connected') {
-        statusEl.className = 'connected';
-    } else if (status === 'Disconnected') {
-        statusEl.className = 'disconnected';
-    } else {
-        statusEl.className = ''; 
-    }
+    if (status === "Connected") statusEl.className = "connected";
+    else if (status === "Disconnected" || status === "Error") statusEl.className = "disconnected";
+    else statusEl.className = "";
     if (message) log(`[Status] ${message}`);
 };
 
-window.onload = () => {
-    log("App initialized. Checking Web Bluetooth support...");
-    if (!('bluetooth' in navigator)) {
-        updateStatus('Unsupported', 'Web Bluetooth API is not supported in this browser.');
-        connectBtn.disabled = true;
-    } else {
-        updateStatus('Ready', 'Web Bluetooth detected. Ready to connect.');
-    }
-};
+const nodeId = (num) => "!" + (num >>> 0).toString(16).padStart(8, "0");
 
-connectBtn.addEventListener('click', async () => {
+const hwName = (hw) => Mesh.HardwareModel[hw] ?? String(hw);
+
+function timeAgo(epochSeconds) {
+    if (!epochSeconds) return "never";
+    const secs = Math.max(0, Math.floor(Date.now() / 1000) - epochSeconds);
+    if (secs < 60) return `${secs}s ago`;
+    if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
+    if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`;
+    return `${Math.floor(secs / 86400)}d ago`;
+}
+
+function renderNodes() {
+    const list = [...nodes.values()].sort((a, b) => {
+        if (a.num === myNodeNum) return -1;
+        if (b.num === myNodeNum) return 1;
+        return (b.lastHeard || 0) - (a.lastHeard || 0);
+    });
+    nodeTableBody.replaceChildren(
+        ...list.map((n) => {
+            const tr = document.createElement("tr");
+            if (n.num === myNodeNum) tr.className = "me";
+            const cells = [
+                nodeId(n.num),
+                n.user?.shortName || "",
+                n.user?.longName || "(unknown)",
+                n.user ? hwName(n.user.hwModel) : "",
+                n.num === myNodeNum ? "this radio" : (n.hopsAway === undefined ? "?" : String(n.hopsAway)),
+                n.snr ? n.snr.toFixed(1) : "",
+                n.deviceMetrics?.batteryLevel !== undefined ? `${n.deviceMetrics.batteryLevel}%` : "",
+                timeAgo(n.lastHeard),
+            ];
+            for (const text of cells) {
+                const td = document.createElement("td");
+                td.textContent = text;
+                tr.appendChild(td);
+            }
+            return tr;
+        })
+    );
+    nodeCountEl.textContent = String(nodes.size);
+}
+
+// ---------- Bluetooth ----------
+
+async function writeToRadio(init) {
+    const msg = create(Mesh.ToRadioSchema, init);
+    await toRadio.writeValue(toBinary(Mesh.ToRadioSchema, msg));
+}
+
+// Read fromRadio until it's empty. Only one drain runs at a time; if a fromNum
+// notification arrives mid-drain, we loop once more afterwards.
+async function drainFromRadio() {
+    if (draining) {
+        drainAgain = true;
+        return;
+    }
+    draining = true;
+    try {
+        do {
+            drainAgain = false;
+            while (fromRadio) {
+                const dv = await fromRadio.readValue();
+                if (dv.byteLength === 0) break;
+                const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+                try {
+                    handleFromRadio(fromBinary(Mesh.FromRadioSchema, bytes));
+                } catch (err) {
+                    log(`Could not decode FromRadio (${bytes.length} bytes): ${err.message}`);
+                }
+            }
+        } while (drainAgain);
+    } catch (err) {
+        if (device?.gatt?.connected) log(`Read error: ${err.name} - ${err.message}`);
+    } finally {
+        draining = false;
+    }
+}
+
+function handleFromRadio(msg) {
+    const v = msg.payloadVariant;
+    switch (v.case) {
+        case "myInfo":
+            myNodeNum = v.value.myNodeNum;
+            log(`My node: ${nodeId(myNodeNum)}`);
+            break;
+
+        case "nodeInfo":
+            nodes.set(v.value.num, v.value);
+            renderNodes();
+            break;
+
+        case "configCompleteId":
+            if (v.value === configId) {
+                log(`Config complete. ${nodes.size} node(s) in the node list.`);
+                updateStatus("Connected", "Node list loaded.");
+            }
+            break;
+
+        case "metadata":
+            log(`Firmware ${v.value.firmwareVersion} on ${hwName(v.value.hwModel)}`);
+            break;
+
+        case "packet":
+            handleMeshPacket(v.value);
+            break;
+
+        case "rebooted":
+            log("Radio rebooted.");
+            break;
+
+        default:
+            // config, moduleConfig, channel, queueStatus, etc. Not needed for the node list.
+            break;
+    }
+}
+
+function handleMeshPacket(pkt) {
+    if (pkt.payloadVariant.case !== "decoded") return; // encrypted for someone else
+    const data = pkt.payloadVariant.value;
+    const from = nodes.get(pkt.from)?.user?.shortName || nodeId(pkt.from);
+
+    switch (data.portnum) {
+        case Portnums.PortNum.TEXT_MESSAGE_APP:
+            log(`[Text] ${from}: ${new TextDecoder().decode(data.payload)}`);
+            break;
+
+        case Portnums.PortNum.NODEINFO_APP: {
+            // Live node announcements carry a User, not a NodeInfo.
+            const user = fromBinary(Mesh.UserSchema, data.payload);
+            const existing = nodes.get(pkt.from) ?? create(Mesh.NodeInfoSchema, { num: pkt.from });
+            existing.user = user;
+            existing.lastHeard = pkt.rxTime || Math.floor(Date.now() / 1000);
+            if (pkt.rxSnr) existing.snr = pkt.rxSnr;
+            nodes.set(pkt.from, existing);
+            renderNodes();
+            log(`[NodeInfo] ${user.longName} (${nodeId(pkt.from)})`);
+            break;
+        }
+
+        default: {
+            const known = nodes.get(pkt.from);
+            if (known) {
+                known.lastHeard = pkt.rxTime || Math.floor(Date.now() / 1000);
+                renderNodes();
+            }
+            break;
+        }
+    }
+}
+
+async function connect() {
     log("Connect button clicked.");
     try {
-        updateStatus('Connecting...', 'Requesting device...');
-        
-        // We use a broad name filter so we don't miss the device
+        updateStatus("Connecting...", "Requesting device...");
         device = await navigator.bluetooth.requestDevice({
-            filters: [
-                { namePrefix: 'Heltec' },
-                { namePrefix: 'Meshtastic' }
-            ],
-            optionalServices: [
-    '6ba1b218-15a8-461f-9fa8-5dcae273eafd', // Mesh Service
-    'f75c76d2-129e-4dad-a1dd-7866124401e7', // ToRadio
-    '2c55e69e-4993-11ed-b878-0242ac120002', // FromRadio
-    'ed9da18c-a800-4f66-a670-aa7547e34453', // FromNum
-    '5a3d6e49-06e6-4423-9944-e9de8cdf9547'  // LogRadio
-]
+            filters: [{ services: [MESH_SERVICE] }],
         });
-
         log(`Device selected: ${device.name}`);
-        
-        server = await device.gatt.connect();
+        device.addEventListener("gattserverdisconnected", onDisconnected);
+
+        const server = await device.gatt.connect();
         log("Connected to GATT server.");
 
-        const SERVICE_UUID = '6ba1b218-15a8-461f-9fa8-5dcae273eafd';
-        const TO_RADIO_UUID = 'f75c76d2-129e-4dad-a1dd-7866124401e7';
-        const FROM_RADIO_UUID = '2c55e69e-4993-11ed-b878-0242ac120002';
-        const FROM_NUM_UUID = 'ed9da18c-a800-4f66-a670-aa7547e34453';
-        const LOG_RADIO_UUID = '5a3d6e49-06e6-4423-9944-e9de8cdf9547';
+        const service = await server.getPrimaryService(MESH_SERVICE);
+        toRadio = await service.getCharacteristic(TORADIO_UUID);
+        fromRadio = await service.getCharacteristic(FROMRADIO_UUID);
+        fromNum = await service.getCharacteristic(FROMNUM_UUID);
+        log("Found Meshtastic service and characteristics.");
 
-        log(`Searching for Meshtastic Service: ${SERVICE_UUID}...`);
-        const services = await server.getPrimaryServices();
-        let foundService = null;
+        fromNum.addEventListener("characteristicvaluechanged", () => drainFromRadio());
+        await fromNum.startNotifications();
 
-        for (const service of services) {
-            if (service.uuid === SERVICE_UUID) {
-                foundService = service;
-                break;
-            }
-        }
+        nodes.clear();
+        renderNodes();
+        configId = crypto.getRandomValues(new Uint32Array(1))[0];
+        updateStatus("Syncing...", "Requesting node list from radio...");
+        await writeToRadio({ payloadVariant: { case: "wantConfigId", value: configId } });
+        await drainFromRadio();
 
-        if (foundService) {
-            const characteristics = await foundService.getCharacteristics();
-            
-            txCharacteristic = characteristics.find(c => c.uuid === TO_RADIO_UUID);
-            rxCharacteristic = characteristics.find(c => c.uuid === FROM_RADIO_UUID);
-            const fromNumChar = characteristics.find(c => c.uuid === FROM_NUM_UUID);
-            const logChar = characteristics.find(c => c.uuid === LOG_RADIO_UUID);
-
-            if (!txCharacteristic || !rxCharacteristic) {
-                log(`Error: Could not find required characteristics in service ${SERVICE_UUID}`);
-                log(`ToRadio: ${txCharacteristic ? 'Found' : 'NOT FOUND'}`);
-                log(`FromRadio: ${rxCharacteristic ? 'Found' : 'NOT FOUND'}`);
-                log(`FromNum: ${fromNumChar ? 'Found' : 'NOT FOUND'}`);
-                log(`LogRadio: ${logChar ? 'Found' : 'NOT FOUND'}`);
-                updateStatus('Error', 'Required characteristics missing.');
-                return;
-            }
-
-            log("Meshtastic Service and characteristics identified.");
-            
-            await rxCharacteristic.startNotifications();
-            rxCharacteristic.addEventListener('characteristicvaluechanged', (event) => {
-                const buffer = new Uint8Array(event.target.value);
-                const data = parseDataPacket(buffer);
-
-                if (data && data.portnum === 4) {
-                    const nodeNum = parseNodeInfo(data.payload);
-                    log(`[Node Info] Found Node #${nodeNum}`);
-                } else if (data && data.portnum === 1) {
-                    const decoder = new TextDecoder();
-                    log(`[Text Msg] ${decoder.decode(data.payload)}`);
-                } else if (data && data.portnum === 6) {
-                    log(`[Admin] Received admin packet`);
-                } else {
-                    const decoder = new TextDecoder();
-                    try {
-                        const raw = decoder.decode(buffer);
-                        if (raw.trim().length > 0 && !raw.includes("Node Info")) {
-                            log(raw);
-                        }
-                    } catch (e) {
-                        // Handle binary data that can't be decoded as text
-                    }
-                }
-            });
-
-            if (fromNumChar) {
-                fromNumChar.addEventListener('characteristicvaluechanged', (event) => {
-                    log(`[FromNum Notification] Value: ${new Uint8Array(event.target.value).toString()}`);
-                });
-            }
-
-            log("Notifications started. Receiving data...");
-            updateStatus('Connected', 'Connected via Bluetooth.');
-            connectBtn.disabled = true;
-            commandInput.disabled = false;
-            sendBtn.disabled = false;
-        } else {
-            log(`Could not find Meshtastic Service (${SERVICE_UUID}).`);
-            services.forEach(s => log(`Found Service: ${s.uuid}`));
-            updateStatus('Error', 'Meshtastic Service not found.');
-        }
-
-        device.addEventListener('gattserverdisconnected', onDisconnected);
-
+        connectBtn.disabled = true;
+        commandInput.disabled = false;
+        sendBtn.disabled = false;
     } catch (err) {
         log(`CRITICAL ERROR: ${err.name} - ${err.message}`);
-        updateStatus('Error', err.message);
+        updateStatus("Error", err.message);
     }
-});
+}
 
-async function onDisconnected() {
-    log("Connection lost.");
-    updateStatus('Disconnected', 'Connection lost.');
+function onDisconnected() {
+    toRadio = fromRadio = fromNum = undefined;
+    updateStatus("Disconnected", "Connection lost.");
     connectBtn.disabled = false;
     commandInput.disabled = true;
     sendBtn.disabled = true;
 }
 
-sendBtn.addEventListener('click', async () => {
-    const msg = commandInput.value;
-    if (!msg || !txCharacteristic) {
-        log("Error: Cannot send. Bluetooth characteristic not ready or message empty.");
+async function sendText() {
+    const text = commandInput.value.trim();
+    if (!text || !toRadio) {
+        log("Error: Cannot send. Not connected or message empty.");
         return;
     }
-
     try {
-        log(`Attempting to send: ${msg}`);
-        const encoder = new TextEncoder();
-        const data = encoder.encode(msg + '\n');
-        
-        await txCharacteristic.writeValue(data);
-        
-        log(`Sent: ${msg}`);
-        commandInput.value = '';
+        await writeToRadio({
+            payloadVariant: {
+                case: "packet",
+                value: {
+                    to: BROADCAST_ADDR,
+                    channel: 0,
+                    wantAck: true,
+                    id: crypto.getRandomValues(new Uint32Array(1))[0],
+                    payloadVariant: {
+                        case: "decoded",
+                        value: {
+                            portnum: Portnums.PortNum.TEXT_MESSAGE_APP,
+                            payload: new TextEncoder().encode(text),
+                        },
+                    },
+                },
+            },
+        });
+        log(`[Text] me: ${text}`);
+        commandInput.value = "";
     } catch (err) {
         log(`Error sending: ${err.name} - ${err.message}`);
     }
-});
+}
 
-commandInput.addEventListener('keypress', (e) => {
-    if (e.key === 'Enter') {
-        sendBtn.click();
-    }
-});
+// ---------- UI wiring ----------
 
-const clearBtn = document.createElement('button');
-clearBtn.textContent = "Clear Log";
-clearBtn.style.marginTop = "10px";
-clearBtn.style.display = "block";
-clearBtn.style.padding = "10px";
-clearBtn.style.backgroundColor = "#444";
-clearBtn.style.color = "white";
-clearBtn.style.border = "none";
-clearBtn.style.borderRadius = "4px";
-clearBtn.style.cursor = "pointer";
-clearBtn.onclick = () => { outputLog.innerHTML = ""; };
-document.getElementById('connection-area').appendChild(clearBtn);
+versionEl.textContent = `v${APP_VERSION}`;
+log("App initialized. Checking Web Bluetooth support...");
+if (!("bluetooth" in navigator)) {
+    updateStatus("Unsupported", "Web Bluetooth is not supported in this browser. Use Chrome or Edge over HTTPS or localhost.");
+    connectBtn.disabled = true;
+} else {
+    updateStatus("Disconnected", "Web Bluetooth detected. Ready to connect.");
+}
+
+connectBtn.addEventListener("click", connect);
+sendBtn.addEventListener("click", sendText);
+commandInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") sendText();
+});
+document.getElementById("clear-btn").addEventListener("click", () => {
+    outputLog.replaceChildren();
+});
+setInterval(renderNodes, 30000); // keep "last heard" fresh
