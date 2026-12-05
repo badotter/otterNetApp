@@ -4,9 +4,10 @@ const outputLog = document.getElementById('output-log');
 const commandInput = document.getElementById('command-input');
 const sendBtn = document.getElementById('send-btn');
 
-let port;
-let reader;
-let writer;
+let device;
+let server;
+let txCharacteristic;
+let rxCharacteristic;
 
 const log = (msg) => {
     const div = document.createElement('div');
@@ -27,85 +28,97 @@ const updateStatus = (status, message = "") => {
     if (message) log(`[Status] ${message}`);
 };
 
-// Check for WebSerial support on load
+// Check for Web Bluetooth support on load
 window.onload = () => {
-    log("App initialized. Checking WebSerial support...");
-    if (!('serial' in navigator)) {
-        updateStatus('Unsupported', 'WebSerial API is not supported in this browser.');
+    log("App initialized. Checking Web Bluetooth support...");
+    if (!('bluetooth' in navigator)) {
+        updateStatus('Unsupported', 'Web Bluetooth API is not supported in this browser.');
         connectBtn.disabled = true;
     } else {
-        updateStatus('Ready', 'WebSerial detected. Ready to connect.');
+        updateStatus('Ready', 'Web Bluetooth detected. Ready to connect.');
     }
 };
 
 connectBtn.addEventListener('click', async () => {
     log("Connect button clicked.");
     try {
-        updateStatus('Connecting...', 'Requesting port...');
-        log("Requesting serial port from browser...");
+        updateStatus('Connecting...', 'Requesting device...');
+        log("Requesting Bluetooth device...");
         
-        port = await navigator.serial.requestPort();
-        log("Port requested successfully. Opening...");
+        // Filter for common Heltec/Bluetooth serial devices
+        // We use a name prefix filter and a service UUID for the Nordic UART Service (NUS)
+        device = await navigator.bluetooth.requestDevice({
+            filters: [
+                { namePrefix: 'Heltec' },
+                { namePrefix: 'Meshtastic' },
+                { services: ['6e400001-b5a3-483e-a1f7-10c999222893'] }
+            ],
+            optionalServices: ['6e400001-b5a3-483e-a1f7-10c999222893']
+        });
 
-        await port.open({ baudRate: 115200 });
-        log("Port opened successfully.");
+        log(`Device selected: ${device.name}`);
         
-        updateStatus('Connected', 'Connected to Heltec.');
+        server = await device.gatt.connect();
+        log("Connected to GATT server.");
+
+        // Nordic UART Service UUID
+        const NUS_SERVICE_UUID = '6e400001-b5a3-483e-a1f7-10c999222893';
+        const service = await server.getPrimaryService(NUS_SERVICE_UUID);
+        
+        // Characteristic UUIDs for NUS
+        // TX (Write) is usually 0x2802, RX (Notify) is 0x2803
+        txCharacteristic = await service.getCharacteristic('6e400001-b5a3-0000-b5a3-000000000000'); 
+        rxCharacteristic = await service.getCharacteristic('6e400001-b5a3-0000-b5a3-000000000001');
+
+        log("Found UART characteristics.");
+
+        // Setup notifications for RX (reading data)
+        await rxCharacteristic.startNotifications();
+        rxCharacteristic.addEventListener('characteristicvaluechanged', (event) => {
+            const value = new TextDecoder().decode(event.target.value);
+            if (value.trim().length > 0) {
+                log(value);
+            }
+        });
+
+        log("Notifications started. Receiving data...");
+        
+        updateStatus('Connected', 'Connected via Bluetooth.');
         connectBtn.disabled = true;
         commandInput.disabled = false;
         sendBtn.disabled = false;
 
-        log("Starting read loop...");
-        readLoop();
+        // Handle unexpected disconnection
+        device.addEventListener('gattserverdisconnected', onDisconnected);
+
     } catch (err) {
         log(`CRITICAL ERROR: ${err.name} - ${err.message}`);
         updateStatus('Error', err.message);
     }
 });
 
-async function readLoop() {
-    try {
-        while (port && port.readable) {
-            reader = port.readable.getReader();
-            log("Reader active.");
-            while (true) {
-                const { value, done } = await reader.read();
-                if (done) break;
-                
-                const text = new TextDecoder().decode(value);
-                if (text.trim().length > 0) {
-                    log(text);
-                }
-            }
-            break;
-        }
-    } catch (err) {
-        log(`Read Loop Error: ${err.name} - ${err.message}`);
-    } finally {
-        if (reader) {
-            try { await reader.releaseLock(); } catch(e) {}
-            log("Reader lock released.");
-        }
-        updateStatus('Disconnected', 'Connection lost.');
-        connectBtn.disabled = false;
-        commandInput.disabled = true;
-        sendBtn.disabled = true;
-    }
+async function onDisconnected() {
+    log("Connection lost.");
+    updateStatus('Disconnected', 'Connection lost.');
+    connectBtn.disabled = false;
+    commandInput.disabled = true;
+    sendBtn.disabled = true;
 }
 
 sendBtn.addEventListener('click', async () => {
     const msg = commandInput.value;
-    if (!msg || !port || !port.writable) {
-        log("Error: Cannot send. Port not ready or message empty.");
+    if (!msg || !txCharacteristic) {
+        log("Error: Cannot send. Bluetooth characteristic not ready or message empty.");
         return;
     }
 
     try {
         log(`Attempting to send: ${msg}`);
         const encoder = new TextEncoder();
-        writer = port.writable.getWriter();
-        await writer.write(encoder.encode(msg + '\n'));
-        await writer.releaseLock();
+        const data = encoder.encode(msg + '\n');
+        
+        // Write data to the TX characteristic
+        await txCharacteristic.writeValue(data);
         
         log(`Sent: ${msg}`);
         commandInput.value = '';
@@ -120,7 +133,7 @@ commandInput.addEventListener('keypress', (e) => {
     }
 });
 
-// Added a clear button for easier debugging
+// Clear log button
 const clearBtn = document.createElement('button');
 clearBtn.textContent = "Clear Log";
 clearBtn.style.marginTop = "10px";
