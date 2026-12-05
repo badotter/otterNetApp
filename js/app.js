@@ -104,9 +104,32 @@ function renderNodes() {
 
 // ---------- Bluetooth ----------
 
+// Android allows only one GATT operation at a time. Every read, write and
+// notification call goes through this queue so they never overlap.
+let gattQueue = Promise.resolve();
+function gattOp(label, fn, retries = 2) {
+    const run = async () => {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                return await fn();
+            } catch (err) {
+                if (attempt >= retries || !device?.gatt?.connected) {
+                    err.message = `${label}: ${err.message}`;
+                    throw err;
+                }
+                log(`${label} failed (${err.message}), retrying...`);
+                await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+            }
+        }
+    };
+    const p = gattQueue.then(run);
+    gattQueue = p.catch(() => {});
+    return p;
+}
+
 async function writeToRadio(init) {
-    const msg = create(Mesh.ToRadioSchema, init);
-    await toRadio.writeValue(toBinary(Mesh.ToRadioSchema, msg));
+    const bytes = toBinary(Mesh.ToRadioSchema, create(Mesh.ToRadioSchema, init));
+    await gattOp("write toRadio", () => toRadio.writeValueWithResponse(bytes));
 }
 
 // Read fromRadio until it's empty. Only one drain runs at a time; if a fromNum
@@ -121,7 +144,7 @@ async function drainFromRadio() {
         do {
             drainAgain = false;
             while (fromRadio) {
-                const dv = await fromRadio.readValue();
+                const dv = await gattOp("read fromRadio", () => fromRadio.readValue());
                 if (dv.byteLength === 0) break;
                 const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
                 try {
@@ -230,7 +253,7 @@ async function connect() {
         log("Found Meshtastic service and characteristics.");
 
         fromNum.addEventListener("characteristicvaluechanged", () => drainFromRadio());
-        await fromNum.startNotifications();
+        await gattOp("subscribe fromNum", () => fromNum.startNotifications());
 
         nodes.clear();
         renderNodes();
