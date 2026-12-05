@@ -12,7 +12,7 @@
 // It's loaded with a dynamic import() so that if it's missing, the page says so instead
 // of silently doing nothing.
 
-const APP_VERSION = "1.1.1";
+const APP_VERSION = "1.1.2";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -104,8 +104,9 @@ function renderNodes() {
 
 // ---------- Bluetooth ----------
 
-// Android allows only one GATT operation at a time. Every read, write and
-// notification call goes through this queue so they never overlap.
+// Android allows only one GATT operation at a time. If a read starts while a write is
+// still in flight, Chrome fails with "GATT operation failed for unknown reason".
+// Every read, write and notification call goes through this queue so they never overlap.
 let gattQueue = Promise.resolve();
 function gattOp(label, fn, retries = 2) {
     const run = async () => {
@@ -128,8 +129,10 @@ function gattOp(label, fn, retries = 2) {
 }
 
 async function writeToRadio(init) {
+    const char = toRadio; // keep our own reference in case a disconnect clears toRadio
+    if (!char) throw new Error("toRadio is not set. Either the radio disconnected, or connect() never looked it up.");
     const bytes = toBinary(Mesh.ToRadioSchema, create(Mesh.ToRadioSchema, init));
-    await gattOp("write toRadio", () => toRadio.writeValueWithResponse(bytes));
+    await gattOp("write toRadio", () => char.writeValueWithResponse(bytes));
 }
 
 // Read fromRadio until it's empty. Only one drain runs at a time; if a fromNum
