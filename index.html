@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>otterNet Web Client</title>
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#000000">
+    <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+    <div id="app">
+        <header>
+            <h1>otterNet</h1>
+            <div id="connection-status" class="disconnected">Disconnected</div>
+        </header>
+
+        <main>
+            <section id="connection-area">
+                <button id="connect-btn">Connect to Heltec (USB)</button>
+                <p class="hint">Please connect your Heltec device via USB and click the button.</p>
+            </section>
+
+            <section id="terminal">
+                <div id="output-log"></div>
+                <input type="text" id="command-input" placeholder="Enter command..." disabled>
+                <button id="send-btn" disabled>Send</button>
+            </section>
+        </main>
+    </div>
+
+    <script src="js/app.js"></script>
+    <script>
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('sw.js').then(reg => {
+                    console.log('Service Worker registered');
+                }).catch(err => {
+                    console.error('Service Worker registration failed', err);
+                });
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,88 @@
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background-color: #121212;
+    color: #e0e0e0;
+    margin: 0;
+    padding: 20px;
+}
+
+#app {
+    max-width: 800px;
+    margin: 0 auto;
+}
+
+header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid #333;
+    padding-bottom: 20px;
+    margin-bottom: 20px;
+}
+
+#connection-status {
+    padding: 5px 10px;
+    border-radius: 4px;
+    font-weight: bold;
+}
+
+.disconnected {
+    background-color: #cf6679;
+    color: #000;
+}
+
+.connected {
+    background-color: #03dac6;
+    color: #000;
+}
+
+#connection-area {
+    text-align: center;
+    margin-bottom: 40px;
+    padding: 20px;
+    background-color: #1e1e1e;
+    border-radius: 8px;
+}
+
+#terminal {
+    background-color: #000;
+    padding: 20px;
+    border-radius: 8px;
+    border: 1px solid #333;
+}
+
+#output-log {
+    height: 300px;
+    overflow-y: auto;
+    font-family: "Courier New", Courier, monospace;
+    margin-bottom: 10px;
+    white-space: pre-wrap;
+}
+
+#command-input {
+    width: 70%;
+    padding: 10px;
+    background-color: #222;
+    border: 1px solid #444;
+    color: #fff;
+    border-radius: 4px;
+}
+
+#send-btn {
+    padding: 10px 20px;
+    background-color: #03dac6;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+    margin-left: 10px;
+}
+
+#send-btn:disabled {
+    background-color: #444;
+    cursor: not-allowed;
+}
+
+.hint {
+    font-size: 0.8em;
+    color: #888;
+}
