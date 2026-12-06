@@ -23,7 +23,7 @@
 //           and a favorite star, or start a DM.
 //   Log   - the console log.
 
-const APP_VERSION = "1.3.1";
+const APP_VERSION = "1.4.0";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -38,6 +38,14 @@ const NONCE_ONLY_CONFIG = 69420; // config and channels, no node list
 const NONCE_ONLY_NODES = 69421; // node list only
 const MAX_TEXT_BYTES = 200; // Meshtastic text messages are limited to about 200 bytes
 const MAX_MESSAGES_PER_CHAT = 300;
+
+// otterNet batch replies: the server sends a multi-part reply one part at a time as
+// "^i/N text" (or "^ text" for a single part) and waits for "/ack i of N" before sending
+// the next. If no ack arrives it resends the same part (every 20 s, up to 3 tries).
+// "^3/7 hello" -> index 3, total 7. "^ hello" -> 1 of 1.
+const BATCH_RE = /^\^(?:(\d+)\/(\d+))?(?:\s|$)/;
+// A resent part with the same number and text within this window is a repeat, not a new message.
+const BATCH_REPEAT_WINDOW_MS = 5 * 60 * 1000;
 
 const DEVICE_ROLES = ["Client", "Client mute", "Router", "Router client", "Repeater", "Tracker",
     "Sensor", "TAK", "Client hidden", "Lost and found", "TAK tracker", "Router late", "Client base"];
@@ -331,7 +339,8 @@ function messageEl(key, m) {
     div.dataset.id = String(m.id);
     if (!m.mine && key.startsWith("ch:")) div.appendChild(el("div", "msg-from", displayName(m.from)));
     div.appendChild(document.createTextNode(m.text));
-    const meta = el("div", m.status === "failed" ? "msg-meta failed" : "msg-meta", clockTime(m.time));
+    const metaText = m.batch ? `${m.batch.index}/${m.batch.total} · ${clockTime(m.time)}` : clockTime(m.time);
+    const meta = el("div", m.status === "failed" ? "msg-meta failed" : "msg-meta", metaText);
     if (m.mine) meta.textContent += `  ${statusText(m)}`;
     div.appendChild(meta);
     return div;
@@ -433,6 +442,42 @@ async function sendText() {
         updateMessageStatus(key, id, "failed", "not sent to radio");
         log(`Error sending: ${err.name} - ${err.message}`);
     }
+}
+
+// ---------- Batch replies ----------
+
+function parseBatch(text) {
+    const m = BATCH_RE.exec(text);
+    if (!m) return null;
+    const index = m[1] ? Number(m[1]) : 1;
+    const total = m[2] ? Number(m[2]) : 1;
+    return { index, total, body: text.slice(m[0].length) };
+}
+
+// Tell the server we got part `index` of `total`, so it sends the next one.
+// Sent as a DM on channel 0, like the old client firmware did. Not shown in the chat.
+function sendBatchAck(to, index, total) {
+    const text = `/ack ${index} of ${total}`;
+    writeToRadio({
+        payloadVariant: {
+            case: "packet",
+            value: {
+                to,
+                channel: 0,
+                wantAck: true,
+                id: crypto.getRandomValues(new Uint32Array(1))[0],
+                payloadVariant: {
+                    case: "decoded",
+                    value: {
+                        portnum: Portnums.PortNum.TEXT_MESSAGE_APP,
+                        payload: new TextEncoder().encode(text),
+                    },
+                },
+            },
+        },
+    })
+        .then(() => log(`[Batch] me -> ${displayName(to)}: ${text}`))
+        .catch((err) => log(`[Batch] Could not send "${text}": ${err.message}`));
 }
 
 // ---------- Nodes ----------
@@ -807,14 +852,28 @@ function handleMeshPacket(pkt) {
             else if (pkt.to === myNodeNum) key = `dm:${pkt.from}`;
             else if (mine) key = `dm:${pkt.to}`;
             else break; // a DM between two other nodes
+            const time = pkt.rxTime ? pkt.rxTime * 1000 : Date.now();
+            const batch = mine ? null : parseBatch(text);
+            if (batch) {
+                // Always ack, even a repeat: a repeat means our earlier ack was lost.
+                sendBatchAck(pkt.from, batch.index, batch.total);
+                const repeat = getConversation(key).messages.some((m) =>
+                    m.from === pkt.from && m.batch?.index === batch.index && m.batch?.total === batch.total &&
+                    m.text === batch.body && Math.abs(m.time - time) < BATCH_REPEAT_WINDOW_MS);
+                if (repeat) {
+                    log(`[Batch] ${displayName(pkt.from)} resent part ${batch.index}/${batch.total}, acked again`);
+                    break;
+                }
+            }
             addMessage(key, {
                 id: pkt.id,
                 from: pkt.from,
                 to: pkt.to,
-                text,
-                time: pkt.rxTime ? pkt.rxTime * 1000 : Date.now(),
+                text: batch ? batch.body : text,
+                time,
                 mine,
                 status: mine ? "sent" : undefined,
+                ...(batch && { batch: { index: batch.index, total: batch.total } }),
             });
             log(`[Text] ${displayName(pkt.from)} -> ${chatTitle(key)}: ${text}`);
             break;
