@@ -37,15 +37,13 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.1.9</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.1.10</span></h1>
             <div id="connection-status" class="disconnected">Disconnected</div>
         </header>
 
         <main>
             <section id="connection-area">
                 <button id="connect-btn">Connect to Heltec (Bluetooth)</button>
-                <p class="hint">Use Chrome or Edge. Disconnect the Meshtastic phone app first, since the radio accepts one Bluetooth client at a time. If the Heltec shows a PIN, enter it when asked.</p>
-                <button id="clear-btn" class="secondary">Clear Log</button>
             </section>
 
             <section id="nodes">
@@ -59,12 +57,12 @@
                     </table>
                 </div>
             </section>
-
+            <div id="input-area">
+                <input type="text" id="command-input" placeholder="Send a text message to the primary channel..." disabled>
+                <button id="send-btn" disabled>Send</button>
+            </div>
             <section id="terminal">
-                <div id="input-area">
-                    <input type="text" id="command-input" placeholder="Send a text message to the primary channel..." disabled>
-                    <button id="send-btn" disabled>Send</button>
-                </div>
+                <button id="clear-btn" class="secondary">Clear Log</button>
                 <div id="output-log"></div>
             </section>
         </main>
