@@ -408,6 +408,68 @@ h1 .version {
     color: #ff8a9a;
 }
 
+/* ---------- Keys tab ---------- */
+
+.key-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.key-form {
+    padding: 12px;
+    margin-bottom: 10px;
+    background-color: #1e1e1e;
+    border-radius: 8px;
+}
+
+.key-status {
+    font-size: 0.85em;
+    color: #03dac6;
+    min-height: 1.2em;
+    margin-bottom: 6px;
+}
+
+.key-status.error {
+    color: #ff8a9a;
+}
+
+#key-list:empty::after {
+    content: "No keys yet. Make a new one, or scan a QR code someone shared with you.";
+    display: block;
+    padding: 10px 8px;
+    color: #888;
+}
+
+.avatar.key {
+    background-color: #f0b429;
+    font-size: 1.2em;
+}
+
+.qr-wrap {
+    text-align: center;
+    margin-bottom: 14px;
+}
+
+canvas.qr {
+    width: min(100%, 300px);
+    height: auto;
+    border-radius: 8px;
+    image-rendering: pixelated;
+}
+
+.key-text {
+    font-family: ui-monospace, Consolas, monospace;
+    word-break: break-all;
+    user-select: all;
+}
+
+.btn.danger {
+    background-color: #5c2530;
+    color: #ffb3bf;
+}
+
 /* ---------- Nodes tab ---------- */
 
 #node-search {

@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.6.0">
+    <meta name="version" content="1.7.0">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -37,13 +37,14 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.6.0</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.7.0</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
         <nav id="tabs" role="tablist">
             <button class="tab active" role="tab" data-tab="chats">Chats <span id="unread-count" class="badge" hidden>0</span></button>
             <button class="tab" role="tab" data-tab="nodes">Nodes <span id="node-count" class="badge muted">0</span></button>
+            <button class="tab" role="tab" data-tab="keys">Keys</button>
             <button class="tab" role="tab" data-tab="log">Log</button>
         </nav>
 
@@ -79,6 +80,31 @@
                 <ul id="node-list" class="list"></ul>
             </section>
 
+            <!-- Keys: shared secrets for blind-routed messages, shared as QR codes -->
+            <section id="tab-keys" class="tab-panel" role="tabpanel" hidden>
+                <div class="key-actions">
+                    <button id="key-new-btn" class="btn primary" type="button">New key</button>
+                    <button id="key-scan-btn" class="btn" type="button">Scan QR image</button>
+                    <button id="key-paste-btn" class="btn" type="button">Paste key</button>
+                    <input type="file" id="key-scan-input" accept="image/*" hidden>
+                </div>
+                <form id="key-add-form" class="node-form key-form" autocomplete="off" hidden>
+                    <label>Name
+                        <input type="text" id="key-add-name" maxlength="40" placeholder="e.g. Family">
+                    </label>
+                    <label id="key-add-text-label">Key (base64, from another otterNet user or a Meshtastic channel)
+                        <input type="text" id="key-add-text" spellcheck="false" placeholder="Paste the key here">
+                    </label>
+                    <div class="buttons">
+                        <button type="submit" id="key-add-submit" class="btn primary">Create</button>
+                        <button type="button" id="key-add-cancel" class="btn">Cancel</button>
+                    </div>
+                </form>
+                <div id="key-status" class="key-status" role="status"></div>
+                <ul id="key-list" class="list"></ul>
+                <p class="hint">Anyone with a picture of a key's QR code can read messages sent with that key, so share it only with the people who should. Keys are saved in this browser only: if they're lost, scan the QR code again.</p>
+            </section>
+
             <!-- Log: the console log -->
             <section id="tab-log" class="tab-panel" role="tabpanel" hidden>
                 <section id="terminal">
@@ -89,6 +115,8 @@
         </main>
     </div>
 
+    <script src="js/qrcode-generator.js"></script>
+    <script src="js/jsQR.js"></script>
     <script src="js/app.js"></script>
     <script>
         if ('serviceWorker' in navigator) {

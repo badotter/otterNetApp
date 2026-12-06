@@ -23,7 +23,7 @@
 //           and a favorite star, or start a DM.
 //   Log   - the console log.
 
-const APP_VERSION = "1.6.0";
+const APP_VERSION = "1.7.0";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -795,6 +795,340 @@ function cacheNodeName(n) {
     cachedNodes[n.num] = { longName: n.user.longName, shortName: n.user.shortName };
     store.set("nodeNames", cachedNodes);
 }
+
+// ---------- Keys (shared secrets for blind-routed messages) ----------
+//
+// A key is a random AES secret, the same kind Meshtastic uses as a channel PSK:
+// 32 bytes (AES-256) when made here, and 16-byte (AES-128) keys pasted from Meshtastic
+// are accepted too. It's shared as a QR code: anyone with a picture of the code is in
+// on the secret, and can scan it again if this browser's storage is cleared.
+//
+// QR text: otternet:key?v=1&n=<name>&k=<key as base64url>
+// A bare base64 key (e.g. a Meshtastic channel PSK) is also accepted when scanning or pasting.
+// The key ID is the first 4 bytes of SHA-256(key), in hex: the same key always has the same ID,
+// so it can later tag which key a message was encrypted with.
+// Keys are saved in this browser only, and aren't used to encrypt anything yet.
+
+const KEY_URI_PREFIX = "otternet:key?";
+const keys = store.get("keys", []); // [{ id, name, key (base64), created (ms) }]
+const saveKeys = () => store.set("keys", keys);
+let openKeyId = null;
+let keyFormMode = "new"; // "new" makes a random key, "paste" takes one from the text box
+
+const keyListEl = $("key-list");
+const keyStatusEl = $("key-status");
+const keyForm = $("key-add-form");
+const keyNameInput = $("key-add-name");
+const keyTextInput = $("key-add-text");
+const keyScanInput = $("key-scan-input");
+
+// Encode QR text as UTF-8 so names with accents or emoji survive.
+if (window.qrcode) qrcode.stringToBytes = qrcode.stringToBytesFuncs["UTF-8"];
+
+function bytesToB64(bytes) {
+    let s = "";
+    for (const b of bytes) s += String.fromCharCode(b);
+    return btoa(s);
+}
+
+// Accepts standard or URL-safe base64, with or without padding. Throws on bad input.
+function b64ToBytes(str) {
+    let s = str.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) s += "=";
+    return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+
+const b64url = (bytes) => bytesToB64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+async function computeKeyId(bytes) {
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    return [...hash.slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+const keyType = (k) => (b64ToBytes(k.key).length === 16 ? "AES-128" : "AES-256");
+const keyUri = (k) => `${KEY_URI_PREFIX}v=1&n=${encodeURIComponent(k.name)}&k=${b64url(b64ToBytes(k.key))}`;
+
+function checkKeyLength(bytes) {
+    if (bytes.length !== 16 && bytes.length !== 32) {
+        throw new Error(`A key must be 16 or 32 bytes, and this one is ${bytes.length}.`);
+    }
+}
+
+// Read a key from QR or pasted text. Returns { name, bytes }; throws an Error the user can read.
+function parseKeyText(text) {
+    const t = text.trim();
+    if (t.toLowerCase().startsWith(KEY_URI_PREFIX)) {
+        const params = new URLSearchParams(t.slice(KEY_URI_PREFIX.length));
+        let bytes;
+        try {
+            bytes = b64ToBytes(params.get("k") || "");
+        } catch {
+            throw new Error("This otterNet key code is damaged (the key part isn't valid base64).");
+        }
+        checkKeyLength(bytes);
+        return { name: params.get("n") || "", bytes };
+    }
+    let bytes;
+    try {
+        bytes = b64ToBytes(t);
+    } catch {
+        throw new Error("That isn't an otterNet key or a base64 key.");
+    }
+    checkKeyLength(bytes);
+    return { name: "", bytes };
+}
+
+// Save a key unless we already have it. Returns { key, existing }.
+async function addKey(name, bytes) {
+    const id = await computeKeyId(bytes);
+    const existing = keys.find((k) => k.id === id);
+    if (existing) return { key: existing, existing: true };
+    const key = { id, name: name.trim() || `Key ${id}`, key: bytesToB64(bytes), created: Date.now() };
+    keys.push(key);
+    saveKeys();
+    log(`[Keys] Added "${key.name}" (${keyType(key)}, ID ${id})`);
+    return { key, existing: false };
+}
+
+function setKeyStatus(msg, isError = false) {
+    keyStatusEl.textContent = msg;
+    keyStatusEl.classList.toggle("error", isError);
+}
+
+// Draw a key's QR code with its name underneath, on white so any scanner can read it.
+function drawKeyQr(k) {
+    const canvas = document.createElement("canvas");
+    canvas.className = "qr";
+    if (!window.qrcode) return canvas; // the library didn't load; the page error box says so
+    const qr = qrcode(0, "M");
+    qr.addData(keyUri(k), "Byte");
+    qr.make();
+    const n = qr.getModuleCount();
+    const cell = 8;
+    const quiet = 4; // blank border, in modules, that scanners need
+    const labelH = 48;
+    const size = (n + quiet * 2) * cell;
+    canvas.width = size;
+    canvas.height = size + labelH;
+    const g = canvas.getContext("2d");
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, canvas.width, canvas.height);
+    g.fillStyle = "#000";
+    for (let r = 0; r < n; r++) {
+        for (let c = 0; c < n; c++) {
+            if (qr.isDark(r, c)) g.fillRect((quiet + c) * cell, (quiet + r) * cell, cell, cell);
+        }
+    }
+    g.font = "bold 22px sans-serif";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText(`otterNet key: ${k.name}`, size / 2, size + labelH / 2 - 8, size - 16);
+    return canvas;
+}
+
+function saveQrImage(k, canvas) {
+    canvas.toBlob((blob) => {
+        if (!blob) return setKeyStatus("Could not make the image.", true);
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `otternet-key-${k.name.replace(/[^\w-]+/g, "_")}.png`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }, "image/png");
+}
+
+function buildKeyDetails(k) {
+    const box = el("div", "node-details key-details");
+    const qrWrap = el("div", "qr-wrap");
+    const canvas = drawKeyQr(k);
+    qrWrap.appendChild(canvas);
+
+    const grid = el("dl", "info-grid");
+    const keyDd = el("dd", "key-text", k.key);
+    grid.append(
+        el("dt", "", "Key ID"), el("dd", "", k.id),
+        el("dt", "", "Type"), el("dd", "", keyType(k)),
+        el("dt", "", "Added"), el("dd", "", new Date(k.created).toLocaleString()),
+        el("dt", "", "Key"), keyDd,
+    );
+
+    const form = el("form", "node-form");
+    form.autocomplete = "off";
+    const nameLabel = el("label", "", "Name");
+    const nameInput = el("input");
+    nameInput.type = "text";
+    nameInput.maxLength = 40;
+    nameInput.value = k.name;
+    nameLabel.appendChild(nameInput);
+
+    const buttons = el("div", "buttons");
+    const save = el("button", "btn primary", "Save name");
+    save.type = "submit";
+    const img = el("button", "btn", "Save QR image");
+    img.type = "button";
+    const copy = el("button", "btn", "Copy key");
+    copy.type = "button";
+    const del = el("button", "btn danger", "Delete");
+    del.type = "button";
+    const close = el("button", "btn", "Close");
+    close.type = "button";
+    buttons.append(save, img, copy, del, close);
+    form.append(nameLabel, buttons);
+
+    form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const name = nameInput.value.trim();
+        if (!name || name === k.name) return;
+        k.name = name;
+        saveKeys();
+        renderKeys(); // redraws the QR with the new name
+        setKeyStatus(`Renamed to "${name}".`);
+    });
+    img.addEventListener("click", () => saveQrImage(k, canvas));
+    copy.addEventListener("click", async () => {
+        try {
+            await navigator.clipboard.writeText(k.key);
+            setKeyStatus("Key copied.");
+        } catch {
+            setKeyStatus("Could not copy. Select the key text and copy it by hand.", true);
+        }
+    });
+    del.addEventListener("click", () => {
+        if (!confirm(`Delete the key "${k.name}"? You can get it back only by scanning its QR code again.`)) return;
+        keys.splice(keys.indexOf(k), 1);
+        saveKeys();
+        openKeyId = null;
+        renderKeys();
+        setKeyStatus(`Deleted "${k.name}".`);
+        log(`[Keys] Deleted "${k.name}" (ID ${k.id})`);
+    });
+    close.addEventListener("click", () => {
+        openKeyId = null;
+        renderKeys();
+    });
+
+    box.append(qrWrap, grid, form);
+    return box;
+}
+
+function renderKeys() {
+    keyListEl.replaceChildren(
+        ...[...keys].sort((a, b) => a.name.localeCompare(b.name)).map((k) => {
+            const li = el("li");
+            const row = el("div", "row");
+            const main = el("div", "row-main");
+            main.append(el("div", "row-title", k.name), el("div", "row-sub", `${keyType(k)} · ID ${k.id}`));
+            row.append(el("div", "avatar key", "🔑"), main, el("div", "row-side", clockTime(k.created)));
+            row.addEventListener("click", () => {
+                openKeyId = openKeyId === k.id ? null : k.id;
+                renderKeys();
+            });
+            li.appendChild(row);
+            if (openKeyId === k.id) li.appendChild(buildKeyDetails(k));
+            return li;
+        })
+    );
+}
+
+function openKeyForm(mode) {
+    keyFormMode = mode;
+    keyForm.hidden = false;
+    $("key-add-text-label").hidden = mode !== "paste";
+    $("key-add-submit").textContent = mode === "paste" ? "Add key" : "Create";
+    keyNameInput.value = "";
+    keyTextInput.value = "";
+    setKeyStatus(mode === "paste" ? "Paste a key and give it a name." : "Name the new key, for example after the group that will share it.");
+    (mode === "paste" ? keyTextInput : keyNameInput).focus();
+}
+
+function closeKeyForm() {
+    keyForm.hidden = true;
+}
+
+// Show the key's details and scroll to them, e.g. after adding it.
+function showKey(k) {
+    openKeyId = k.id;
+    renderKeys();
+    keyListEl.querySelector(".key-details")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+keyForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+        let name = keyNameInput.value;
+        let bytes;
+        if (keyFormMode === "paste") {
+            const parsed = parseKeyText(keyTextInput.value);
+            bytes = parsed.bytes;
+            if (!name.trim()) name = parsed.name;
+        } else {
+            bytes = crypto.getRandomValues(new Uint8Array(32));
+        }
+        const { key, existing } = await addKey(name, bytes);
+        closeKeyForm();
+        setKeyStatus(existing ? `You already have this key, as "${key.name}".` : `Added "${key.name}". Share its QR code with the people who should have it.`);
+        showKey(key);
+    } catch (err) {
+        setKeyStatus(err.message, true);
+    }
+});
+
+// Find a QR code in a photo or screenshot. Big photos are scaled down first (faster, and
+// jsQR copes better); if that fails we try smaller sizes, then give up.
+async function decodeQrImage(file) {
+    if (typeof jsQR !== "function") throw new Error("The QR reader (js/jsQR.js) didn't load.");
+    const bmp = await createImageBitmap(file);
+    try {
+        const longest = Math.max(bmp.width, bmp.height);
+        for (const target of [1600, 1000, 600]) {
+            const scale = Math.min(1, target / longest);
+            const w = Math.round(bmp.width * scale);
+            const h = Math.round(bmp.height * scale);
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const g = canvas.getContext("2d", { willReadFrequently: true });
+            g.drawImage(bmp, 0, 0, w, h);
+            const found = jsQR(g.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: "attemptBoth" });
+            if (found) return found.data;
+            if (scale === 1) break; // already tried at full size
+        }
+        return null;
+    } finally {
+        bmp.close();
+    }
+}
+
+keyScanInput.addEventListener("change", async () => {
+    const file = keyScanInput.files[0];
+    keyScanInput.value = ""; // so choosing the same file again still fires
+    if (!file) return;
+    closeKeyForm();
+    setKeyStatus("Reading the image...");
+    try {
+        const text = await decodeQrImage(file);
+        if (!text) {
+            setKeyStatus("No QR code found. Try a sharper picture with the whole code in view.", true);
+            return;
+        }
+        const { name, bytes } = parseKeyText(text);
+        const { key, existing } = await addKey(name, bytes);
+        setKeyStatus(existing ? `You already have this key, as "${key.name}".` : `Added "${key.name}" from the QR code.`);
+        showKey(key);
+    } catch (err) {
+        setKeyStatus(err.message, true);
+    }
+});
+
+$("key-new-btn").addEventListener("click", () => openKeyForm("new"));
+$("key-paste-btn").addEventListener("click", () => openKeyForm("paste"));
+$("key-scan-btn").addEventListener("click", () => keyScanInput.click());
+$("key-add-cancel").addEventListener("click", () => {
+    closeKeyForm();
+    setKeyStatus("");
+});
+
+renderKeys();
 
 // ---------- Bluetooth ----------
 
