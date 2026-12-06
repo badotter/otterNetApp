@@ -25,7 +25,7 @@ const BROADCAST_ADDR = 0xffffffff;
 const NONCE_ONLY_NODES = 69421;
 
 const connectBtn = document.getElementById("connect-btn");
-const statusEl = document.getElementById("connection-status");
+const statusEl = connectBtn; // the Connect button doubles as the status badge
 const outputLog = document.getElementById("output-log");
 const commandInput = document.getElementById("command-input");
 const sendBtn = document.getElementById("send-btn");
@@ -52,10 +52,10 @@ const log = (msg) => {
 };
 
 const updateStatus = (status, message = "") => {
-    statusEl.textContent = status;
-    if (status === "Connected") statusEl.className = "connected";
-    else if (status === "Disconnected" || status === "Error") statusEl.className = "disconnected";
-    else statusEl.className = "";
+    statusEl.textContent = status === "Disconnected" ? "Connect to Heltec" : status;
+    if (status === "Connected") statusEl.className = "status-badge connected";
+    else if (status === "Disconnected" || status === "Error") statusEl.className = "status-badge disconnected";
+    else statusEl.className = "status-badge";
     if (message) log(`[Status] ${message}`);
     if (status === "Error" && message && window.otterShowError) window.otterShowError(message);
 };
