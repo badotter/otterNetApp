@@ -23,7 +23,7 @@
 //           and a favorite star, or start a DM.
 //   Log   - the console log.
 
-const APP_VERSION = "1.3.0";
+const APP_VERSION = "1.3.1";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -111,6 +111,8 @@ let draining = false;
 let drainAgain = false;
 let connectedAt = 0;
 let heartbeatTimer;
+let pollTimer;
+let notifyCount = 0; // fromNum notifications received since connecting
 let ready = false; // true once the node list has loaded and we can send
 const nodes = new Map(); // node num -> NodeInfo
 const pendingAcks = new Map(); // packet id -> conversation key
@@ -681,18 +683,21 @@ async function writeToRadio(init) {
 
 // Read fromRadio until it's empty. Only one drain runs at a time; if a fromNum
 // notification arrives mid-drain, we loop once more afterwards.
+// Returns how many packets it read.
 async function drainFromRadio() {
     if (draining) {
         drainAgain = true;
-        return;
+        return 0;
     }
     draining = true;
+    let count = 0;
     try {
         do {
             drainAgain = false;
             while (fromRadio) {
                 const dv = await gattOp("read fromRadio", () => fromRadio.readValue());
                 if (dv.byteLength === 0) break;
+                count++;
                 const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
                 try {
                     handleFromRadio(fromBinary(Mesh.FromRadioSchema, bytes));
@@ -706,6 +711,7 @@ async function drainFromRadio() {
     } finally {
         draining = false;
     }
+    return count;
 }
 
 function requestConfig(id) {
@@ -753,6 +759,7 @@ function handleFromRadio(msg) {
                 renderChatList();
                 if (openChatKey) $("chat-title").textContent = chatTitle(openChatKey);
                 startHeartbeat();
+                startPolling();
             }
             break;
 
@@ -884,6 +891,7 @@ async function openLink() {
     fromNum = await service.getCharacteristic(FROMNUM_UUID);
     log("Found Meshtastic service and characteristics.");
 
+    notifyCount = 0;
     fromNum.addEventListener("characteristicvaluechanged", onFromNum); // same function, so never added twice
     await gattOp("subscribe fromNum", () => fromNum.startNotifications());
 
@@ -897,12 +905,26 @@ async function openLink() {
 }
 
 function onFromNum() {
+    notifyCount++;
     drainFromRadio();
+}
+
+// Fallback for phones where fromNum notifications don't arrive: read fromRadio every
+// POLL_SECS seconds. A read with nothing waiting is tiny and sends nothing over the air.
+// If a poll finds packets, the notification for them never came, and the log says so.
+const POLL_SECS = 10;
+function startPolling() {
+    clearInterval(pollTimer);
+    pollTimer = setInterval(async () => {
+        if (!ready || draining) return;
+        const found = await drainFromRadio();
+        if (found) log(`Poll picked up ${found} packet(s) that no notification announced (${notifyCount} notification(s) so far).`);
+    }, POLL_SECS * 1000);
 }
 
 // The link between this phone and the Heltec drops every so often (the official Meshtastic
 // web client does the same), so we reconnect by ourselves instead of making you press Connect.
-const RECONNECT_DELAYS_SECS = [ 20, 30, 60, 300];
+const RECONNECT_DELAYS_SECS = [20, 30, 60, 300];
 let userWantsConnection = false;
 let reconnectAttempts = 0;
 let reconnectTimer;
@@ -946,6 +968,7 @@ function startHeartbeat() {
 
 function onDisconnected() {
     clearInterval(heartbeatTimer);
+    clearInterval(pollTimer);
     toRadio = fromRadio = fromNum = undefined;
     ready = false;
     updateComposer();
