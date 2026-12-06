@@ -136,7 +136,7 @@ button.secondary {
 .table-wrap {
     display: block;
     width: 100%;
-    max-height: 400px;
+    height: 400px;
     overflow-y: auto;
     overflow-x: auto;
 }
@@ -144,8 +144,6 @@ button.secondary {
 #node-table {
     width: 100%;
     border-collapse: collapse;
-    max-height: 400px;
-    overflow-y: auto;
     font-size: 0.9em;
 }
 
