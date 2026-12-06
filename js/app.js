@@ -12,7 +12,6 @@
 // It's loaded with a dynamic import() so that if it's missing, the page says so instead
 // of silently doing nothing.
 
-const APP_VERSION = "1.1.3";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -32,7 +31,6 @@ const commandInput = document.getElementById("command-input");
 const sendBtn = document.getElementById("send-btn");
 const nodeTableBody = document.querySelector("#node-table tbody");
 const nodeCountEl = document.getElementById("node-count");
-const versionEl = document.getElementById("app-version");
 
 let device;
 let toRadio;
@@ -42,6 +40,8 @@ let configId = 0;
 let myNodeNum = 0;
 let draining = false;
 let drainAgain = false;
+let connectedAt = 0;
+let heartbeatTimer;
 const nodes = new Map(); // node num -> NodeInfo
 
 const log = (msg) => {
@@ -184,6 +184,7 @@ function handleFromRadio(msg) {
             if (v.value === configId) {
                 log(`Config complete. ${nodes.size} node(s) in the node list.`);
                 updateStatus("Connected", "Node list loaded.");
+                startHeartbeat();
             }
             break;
 
@@ -252,6 +253,7 @@ async function connect() {
 
         const server = await device.gatt.connect();
         log("Connected to GATT server.");
+        connectedAt = Date.now();
 
         const service = await server.getPrimaryService(MESH_SERVICE);
         toRadio = await service.getCharacteristic(TORADIO_UUID);
@@ -279,9 +281,27 @@ async function connect() {
     }
 }
 
+// Heartbeat: a tiny keepalive message to the radio, every HEARTBEAT_SECS seconds (0 = off).
+const HEARTBEAT_SECS = 15;
+function startHeartbeat() {
+    clearInterval(heartbeatTimer);
+    if (!HEARTBEAT_SECS) {
+        log("Heartbeat is off.");
+        return;
+    }
+    log(`Heartbeat every ${HEARTBEAT_SECS}s.`);
+    heartbeatTimer = setInterval(() => {
+        writeToRadio({ payloadVariant: { case: "heartbeat", value: {} } })
+            .then(() => log("Heartbeat sent."))
+            .catch((err) => log(`Heartbeat failed: ${err.message}`));
+    }, HEARTBEAT_SECS * 1000);
+}
+
 function onDisconnected() {
+    clearInterval(heartbeatTimer);
     toRadio = fromRadio = fromNum = undefined;
-    updateStatus("Disconnected", "Connection lost.");
+    const secs = connectedAt ? Math.round((Date.now() - connectedAt) / 1000) : 0;
+    updateStatus("Disconnected", `Connection lost after ${secs}s.`);
     connectBtn.disabled = false;
     commandInput.disabled = true;
     sendBtn.disabled = true;
@@ -321,8 +341,7 @@ async function sendText() {
 
 // ---------- UI wiring ----------
 
-versionEl.textContent = `v${APP_VERSION}`;
-log(`otterNet v${APP_VERSION} loaded from ${location.origin}`);
+log(`otterNet loaded from ${location.origin}`);
 if (location.protocol === "file:") {
     updateStatus("Error", "The page was opened as a file (file://). Serve it from a web server over https:// instead, e.g. GitHub Pages or Netlify.");
     connectBtn.disabled = true;
