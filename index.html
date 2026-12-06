@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.1.4">
+    <meta name="version" content="1.3.0">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -37,29 +37,53 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.1.11</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.3.0</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
+        <nav id="tabs" role="tablist">
+            <button class="tab active" role="tab" data-tab="chats">Chats <span id="unread-count" class="badge" hidden>0</span></button>
+            <button class="tab" role="tab" data-tab="nodes">Nodes <span id="node-count" class="badge muted">0</span></button>
+            <button class="tab" role="tab" data-tab="log">Log</button>
+        </nav>
+
         <main>
-            <section id="nodes">
-                <h2>Nodes <span id="node-count" class="badge">0</span></h2>
-                <div class="table-wrap">
-                    <table id="node-table">
-                        <thead>
-                            <tr><th>ID</th><th>Short</th><th>Name</th><th>Hardware</th><th>Hops</th><th>SNR</th><th>Battery</th><th>Last heard</th></tr>
-                        </thead>
-                        <tbody></tbody>
-                    </table>
+            <!-- Chats: list of channels and DMs, and the open conversation -->
+            <section id="tab-chats" class="tab-panel" role="tabpanel">
+                <div id="chat-list-view">
+                    <ul id="chat-list" class="list"></ul>
+                    <p class="hint">Start a DM from the Nodes tab: open a node and tap Message.</p>
+                </div>
+
+                <div id="chat-view" hidden>
+                    <div class="chat-header">
+                        <button id="chat-back" class="icon-btn" aria-label="Back to chats">&#8592;</button>
+                        <div class="chat-title">
+                            <div id="chat-title"></div>
+                            <div id="chat-subtitle" class="sub"></div>
+                        </div>
+                    </div>
+                    <div id="messages"></div>
+                    <form id="composer" autocomplete="off">
+                        <input type="text" id="command-input" placeholder="Connect to send messages" enterkeyhint="send" disabled>
+                        <button id="send-btn" type="submit" disabled>Send</button>
+                    </form>
+                    <div id="byte-count" class="hint"></div>
                 </div>
             </section>
-            <div id="input-area">
-                <input type="text" id="command-input" placeholder="Send a text message to the primary channel..." disabled>
-                <button id="send-btn" disabled>Send</button>
-            </div>
-            <section id="terminal">
-                <button id="clear-btn" class="secondary">Clear Log</button>
-                <div id="output-log"></div>
+
+            <!-- Nodes: every node the radio knows, each with an edit form -->
+            <section id="tab-nodes" class="tab-panel" role="tabpanel" hidden>
+                <input type="search" id="node-search" placeholder="Search by name, private name or ID">
+                <ul id="node-list" class="list"></ul>
+            </section>
+
+            <!-- Log: the console log -->
+            <section id="tab-log" class="tab-panel" role="tabpanel" hidden>
+                <section id="terminal">
+                    <button id="clear-btn" class="secondary">Clear Log</button>
+                    <div id="output-log"></div>
+                </section>
             </section>
         </main>
     </div>

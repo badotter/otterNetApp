@@ -5,13 +5,25 @@
 //   2. Subscribe to fromNum. A notification there means "packets waiting on fromRadio".
 //   3. Write ToRadio { want_config_id } to toRadio. This asks the radio for its config and node DB.
 //   4. Read fromRadio repeatedly until it returns 0 bytes. Every read is one FromRadio protobuf.
-//   5. FromRadio.node_info entries are the node list. config_complete_id == our id means it's done.
+//   5. config_complete_id == our id means that request is done.
+//
+// We ask in two small steps (firmware 2.7+): first config only (gets the channel list),
+// then nodes only (gets the node list). Older firmware treats both as a full request,
+// which also works, just with more data.
 //
 // meshtastic-protobufs.js is a local bundle of @bufbuild/protobuf + @meshtastic/protobufs,
 // so the app needs no CDN and works offline. Keep it in the same folder as this file.
 // It's loaded with a dynamic import() so that if it's missing, the page says so instead
 // of silently doing nothing.
+//
+// Page layout: three tabs.
+//   Chats - channels and DMs, with a conversation view. Messages are saved in localStorage.
+//   Nodes - every node the radio knows. Tap one to open its edit form, where you can give it
+//           a private name (shown everywhere in this app, never sent to the mesh), notes,
+//           and a favorite star, or start a DM.
+//   Log   - the console log.
 
+const APP_VERSION = "1.3.0";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -21,35 +33,96 @@ const TORADIO_UUID = "f75c76d2-129e-4dad-a1dd-7866124401e7";
 const FROMRADIO_UUID = "2c55e69e-4993-11ed-b878-0242ac120002";
 const FROMNUM_UUID = "ed9da18c-a800-4f66-a670-aa7547e34453";
 const BROADCAST_ADDR = 0xffffffff;
-// Special want_config_id for firmware 2.7+: send only node info.
-const NONCE_ONLY_NODES = 69421;
+// Special want_config_id values for firmware 2.7+.
+const NONCE_ONLY_CONFIG = 69420; // config and channels, no node list
+const NONCE_ONLY_NODES = 69421; // node list only
+const MAX_TEXT_BYTES = 200; // Meshtastic text messages are limited to about 200 bytes
+const MAX_MESSAGES_PER_CHAT = 300;
 
-const connectBtn = document.getElementById("connect-btn");
+const DEVICE_ROLES = ["Client", "Client mute", "Router", "Router client", "Repeater", "Tracker",
+    "Sensor", "TAK", "Client hidden", "Lost and found", "TAK tracker", "Router late", "Client base"];
+
+// ---------- Elements ----------
+
+const $ = (id) => document.getElementById(id);
+const connectBtn = $("connect-btn");
 const statusEl = connectBtn; // the Connect button doubles as the status badge
-const outputLog = document.getElementById("output-log");
-const commandInput = document.getElementById("command-input");
-const sendBtn = document.getElementById("send-btn");
-const nodeTableBody = document.querySelector("#node-table tbody");
-const nodeCountEl = document.getElementById("node-count");
+const outputLog = $("output-log");
+const commandInput = $("command-input");
+const sendBtn = $("send-btn");
+const nodeCountEl = $("node-count");
+const unreadCountEl = $("unread-count");
+const chatListEl = $("chat-list");
+const chatListView = $("chat-list-view");
+const chatView = $("chat-view");
+const messagesEl = $("messages");
+const nodeListEl = $("node-list");
+const nodeSearch = $("node-search");
+const byteCountEl = $("byte-count");
+
+$("app-version").textContent = `v${APP_VERSION}`;
+
+// ---------- Saved data (localStorage) ----------
+
+const store = {
+    get(key, fallback) {
+        try {
+            const raw = localStorage.getItem(`otternet.${key}`);
+            return raw ? JSON.parse(raw) : fallback;
+        } catch {
+            return fallback;
+        }
+    },
+    set(key, value) {
+        try {
+            localStorage.setItem(`otternet.${key}`, JSON.stringify(value));
+        } catch (err) {
+            log(`Could not save ${key}: ${err.message}`);
+        }
+    },
+};
+
+// Private per-node info: { "<node num>": { alias, notes, favorite } }. Never sent to the radio.
+const nodeMeta = store.get("nodeMeta", {});
+// Conversations: { "ch:0" or "dm:<node num>": { messages: [...], lastRead: ms } }
+const conversations = store.get("conversations", {});
+// Channel list from the radio, cached so Chats shows names before you connect.
+const channels = new Map(store.get("channels", []).map((c) => [c.index, c]));
+// Last known node list, cached for names and DM titles before you connect.
+const cachedNodes = store.get("nodeNames", {});
+
+// Messages that were still sending when the page closed will never get an answer.
+for (const conv of Object.values(conversations)) {
+    for (const m of conv.messages) if (m.status === "sending") m.status = "unknown";
+}
+
+const saveConversations = () => store.set("conversations", conversations);
+const saveNodeMeta = () => store.set("nodeMeta", nodeMeta);
+
+// ---------- Bluetooth state ----------
 
 let device;
 let toRadio;
 let fromRadio;
 let fromNum;
 let configId = 0;
-let myNodeNum = 0;
+let myNodeNum = store.get("myNodeNum", 0);
 let draining = false;
 let drainAgain = false;
 let connectedAt = 0;
 let heartbeatTimer;
+let ready = false; // true once the node list has loaded and we can send
 const nodes = new Map(); // node num -> NodeInfo
+const pendingAcks = new Map(); // packet id -> conversation key
 
-const log = (msg) => {
+// ---------- Helpers ----------
+
+function log(msg) {
     const div = document.createElement("div");
     div.textContent = `> ${msg}`;
     outputLog.appendChild(div);
     outputLog.scrollTop = outputLog.scrollHeight;
-};
+}
 
 const updateStatus = (status, message = "") => {
     statusEl.textContent = status === "Disconnected" ? "Connect to Heltec" : status;
@@ -61,8 +134,22 @@ const updateStatus = (status, message = "") => {
 };
 
 const nodeId = (num) => "!" + (num >>> 0).toString(16).padStart(8, "0");
+const hwName = (hw) => Mesh?.HardwareModel[hw] ?? String(hw);
+const metaFor = (num) => nodeMeta[num] || {};
 
-const hwName = (hw) => Mesh.HardwareModel[hw] ?? String(hw);
+// The name shown everywhere in the app: private name first, then the node's own names.
+function displayName(num) {
+    const user = nodes.get(num)?.user;
+    return metaFor(num).alias || user?.longName || cachedNodes[num]?.longName || user?.shortName || nodeId(num);
+}
+
+function shortLabel(num) {
+    const short = nodes.get(num)?.user?.shortName || cachedNodes[num]?.shortName;
+    if (short) return short;
+    const alias = metaFor(num).alias;
+    if (alias) return alias.slice(0, 4);
+    return (num >>> 0).toString(16).slice(-4);
+}
 
 function timeAgo(epochSeconds) {
     if (!epochSeconds) return "never";
@@ -73,35 +160,490 @@ function timeAgo(epochSeconds) {
     return `${Math.floor(secs / 86400)}d ago`;
 }
 
-function renderNodes() {
-    const list = [...nodes.values()].sort((a, b) => {
-        if (a.num === myNodeNum) return -1;
-        if (b.num === myNodeNum) return 1;
-        return (b.lastHeard || 0) - (a.lastHeard || 0);
-    });
-    nodeTableBody.replaceChildren(
-        ...list.map((n) => {
-            const tr = document.createElement("tr");
-            if (n.num === myNodeNum) tr.className = "me";
-            const cells = [
-                nodeId(n.num),
-                n.user?.shortName || "",
-                n.user?.longName || "(unknown)",
-                n.user ? hwName(n.user.hwModel) : "",
-                n.num === myNodeNum ? "this radio" : (n.hopsAway === undefined ? "?" : String(n.hopsAway)),
-                n.snr ? n.snr.toFixed(1) : "",
-                n.deviceMetrics?.batteryLevel !== undefined ? `${n.deviceMetrics.batteryLevel}%` : "",
-                timeAgo(n.lastHeard),
-            ];
-            for (const text of cells) {
-                const td = document.createElement("td");
-                td.textContent = text;
-                tr.appendChild(td);
+function clockTime(ms) {
+    const d = new Date(ms);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    return sameDay ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+}
+
+function el(tag, className, text) {
+    const e = document.createElement(tag);
+    if (className) e.className = className;
+    if (text !== undefined) e.textContent = text;
+    return e;
+}
+
+// ---------- Tabs ----------
+
+let currentTab = "chats";
+function switchTab(name) {
+    currentTab = name;
+    for (const btn of document.querySelectorAll("#tabs .tab")) {
+        btn.classList.toggle("active", btn.dataset.tab === name);
+    }
+    for (const panel of document.querySelectorAll(".tab-panel")) {
+        panel.hidden = panel.id !== `tab-${name}`;
+    }
+    if (name === "log") outputLog.scrollTop = outputLog.scrollHeight;
+    if (name === "chats" && openChatKey) markRead(openChatKey);
+}
+
+// ---------- Chats ----------
+
+let openChatKey = null;
+
+function channelName(index) {
+    const ch = channels.get(index);
+    if (ch?.name) return ch.name;
+    return index === 0 ? "Primary" : `Channel ${index}`;
+}
+
+function chatTitle(key) {
+    const [kind, id] = key.split(":");
+    return kind === "ch" ? `# ${channelName(Number(id))}` : displayName(Number(id));
+}
+
+function getConversation(key) {
+    if (!conversations[key]) conversations[key] = { messages: [], lastRead: Date.now() };
+    return conversations[key];
+}
+
+function unreadCount(key) {
+    const conv = conversations[key];
+    if (!conv) return 0;
+    return conv.messages.filter((m) => !m.mine && m.time > conv.lastRead).length;
+}
+
+function markRead(key) {
+    const conv = conversations[key];
+    if (!conv) return;
+    conv.lastRead = Date.now();
+    saveConversations();
+    renderChatList();
+}
+
+// Channels first, in index order, then DMs with the most recent first.
+function chatKeys() {
+    const chKeys = new Set(["ch:0"]);
+    for (const ch of channels.values()) if (ch.role !== 0) chKeys.add(`ch:${ch.index}`);
+    const dmKeys = [];
+    for (const key of Object.keys(conversations)) {
+        if (key.startsWith("ch:")) chKeys.add(key);
+        else dmKeys.push(key);
+    }
+    const lastTime = (k) => conversations[k]?.messages.at(-1)?.time || 0;
+    return [
+        ...[...chKeys].sort((a, b) => Number(a.slice(3)) - Number(b.slice(3))),
+        ...dmKeys.sort((a, b) => lastTime(b) - lastTime(a)),
+    ];
+}
+
+function renderChatList() {
+    let totalUnread = 0;
+    chatListEl.replaceChildren(
+        ...chatKeys().map((key) => {
+            const isChannel = key.startsWith("ch:");
+            const num = Number(key.slice(3));
+            const last = conversations[key]?.messages.at(-1);
+            const unread = unreadCount(key);
+            totalUnread += unread;
+
+            const li = el("li", "row");
+            const avatar = el("div", isChannel ? "avatar channel" : "avatar", isChannel ? "#" : shortLabel(num));
+            const main = el("div", "row-main");
+            const title = el("div", "row-title", chatTitle(key));
+            if (!isChannel && metaFor(num).favorite) title.appendChild(el("span", "star", "★"));
+            let preview = "No messages yet";
+            if (last) {
+                const who = last.mine ? "You" : isChannel ? displayName(last.from) : "";
+                preview = who ? `${who}: ${last.text}` : last.text;
             }
-            return tr;
+            main.append(title, el("div", "row-sub", preview));
+            const side = el("div", "row-side", last ? clockTime(last.time) : "");
+            if (unread) {
+                side.appendChild(document.createElement("br"));
+                side.appendChild(el("span", "badge", String(unread)));
+            }
+            li.append(avatar, main, side);
+            li.addEventListener("click", () => openChat(key));
+            return li;
         })
     );
+    unreadCountEl.hidden = totalUnread === 0;
+    unreadCountEl.textContent = String(totalUnread);
+}
+
+function openChat(key, { push = true } = {}) {
+    getConversation(key);
+    openChatKey = key;
+    switchTab("chats");
+    chatListView.hidden = true;
+    chatView.hidden = false;
+    $("chat-title").textContent = chatTitle(key);
+    renderChatSubtitle();
+    renderMessages();
+    markRead(key);
+    updateComposer();
+    if (push) history.pushState({ chat: key }, "");
+}
+
+function closeChat() {
+    openChatKey = null;
+    chatView.hidden = true;
+    chatListView.hidden = false;
+    renderChatList();
+}
+
+function renderChatSubtitle() {
+    if (!openChatKey) return;
+    const [kind, id] = openChatKey.split(":");
+    let sub;
+    if (kind === "ch") {
+        sub = id === "0" ? "Primary channel, everyone on the mesh" : `Channel ${id}`;
+    } else {
+        const num = Number(id);
+        const n = nodes.get(num);
+        const parts = [nodeId(num)];
+        if (metaFor(num).alias && n?.user?.longName) parts.push(n.user.longName);
+        if (n) parts.push(`heard ${timeAgo(n.lastHeard)}`);
+        sub = parts.join(" · ");
+    }
+    $("chat-subtitle").textContent = sub;
+}
+
+function statusText(m) {
+    switch (m.status) {
+        case "sending": return "sending…";
+        case "sent": return "✓ sent";
+        case "relayed": return "✓ heard by mesh";
+        case "delivered": return "✓✓ delivered";
+        case "failed": return `✗ failed${m.error ? ` (${m.error})` : ""}`;
+        case "unknown": return "? no answer";
+        default: return "";
+    }
+}
+
+function messageEl(key, m) {
+    const div = el("div", m.mine ? "msg mine" : "msg");
+    div.dataset.id = String(m.id);
+    if (!m.mine && key.startsWith("ch:")) div.appendChild(el("div", "msg-from", displayName(m.from)));
+    div.appendChild(document.createTextNode(m.text));
+    const meta = el("div", m.status === "failed" ? "msg-meta failed" : "msg-meta", clockTime(m.time));
+    if (m.mine) meta.textContent += `  ${statusText(m)}`;
+    div.appendChild(meta);
+    return div;
+}
+
+function renderMessages() {
+    if (!openChatKey) return;
+    const conv = getConversation(openChatKey);
+    messagesEl.replaceChildren(...conv.messages.map((m) => messageEl(openChatKey, m)));
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function addMessage(key, msg) {
+    const conv = getConversation(key);
+    if (conv.messages.some((m) => m.id === msg.id && m.from === msg.from)) return; // duplicate
+    conv.messages.push(msg);
+    if (conv.messages.length > MAX_MESSAGES_PER_CHAT) conv.messages.splice(0, conv.messages.length - MAX_MESSAGES_PER_CHAT);
+    const visible = openChatKey === key && currentTab === "chats" && !chatView.hidden;
+    if (visible) {
+        const atBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 60;
+        messagesEl.appendChild(messageEl(key, msg));
+        if (atBottom || msg.mine) messagesEl.scrollTop = messagesEl.scrollHeight;
+        conv.lastRead = Date.now();
+    }
+    saveConversations();
+    renderChatList();
+}
+
+function updateMessageStatus(key, id, status, error) {
+    const m = conversations[key]?.messages.find((x) => x.mine && x.id === id);
+    if (!m) return;
+    // Never downgrade "delivered" to a weaker status.
+    if (m.status === "delivered" && status !== "failed") return;
+    m.status = status;
+    m.error = error;
+    saveConversations();
+    if (openChatKey === key) {
+        const old = messagesEl.querySelector(`[data-id="${id}"]`);
+        if (old) old.replaceWith(messageEl(key, m));
+    }
+}
+
+function updateComposer() {
+    commandInput.disabled = !ready;
+    commandInput.placeholder = ready
+        ? `Message ${openChatKey ? chatTitle(openChatKey) : ""}`
+        : "Connect to send messages";
+    const bytes = new TextEncoder().encode(commandInput.value).length;
+    byteCountEl.textContent = bytes ? `${bytes} / ${MAX_TEXT_BYTES} bytes` : "";
+    byteCountEl.classList.toggle("over", bytes > MAX_TEXT_BYTES);
+    sendBtn.disabled = !ready || bytes === 0 || bytes > MAX_TEXT_BYTES;
+}
+
+async function sendText() {
+    const text = commandInput.value.trim();
+    if (!openChatKey || !text) return;
+    if (!toRadio || !ready) {
+        log("Error: Cannot send. Not connected.");
+        return;
+    }
+    if (new TextEncoder().encode(text).length > MAX_TEXT_BYTES) {
+        log(`Error: Message is longer than ${MAX_TEXT_BYTES} bytes.`);
+        return;
+    }
+    const key = openChatKey;
+    const [kind, idStr] = key.split(":");
+    const to = kind === "ch" ? BROADCAST_ADDR : Number(idStr);
+    const channel = kind === "ch" ? Number(idStr) : 0;
+    const id = crypto.getRandomValues(new Uint32Array(1))[0];
+
+    addMessage(key, { id, from: myNodeNum, to, text, time: Date.now(), mine: true, status: "sending" });
+    pendingAcks.set(id, key);
+    commandInput.value = "";
+    updateComposer();
+
+    try {
+        await writeToRadio({
+            payloadVariant: {
+                case: "packet",
+                value: {
+                    to,
+                    channel,
+                    wantAck: true,
+                    id,
+                    payloadVariant: {
+                        case: "decoded",
+                        value: {
+                            portnum: Portnums.PortNum.TEXT_MESSAGE_APP,
+                            payload: new TextEncoder().encode(text),
+                        },
+                    },
+                },
+            },
+        });
+        updateMessageStatus(key, id, "sent");
+        log(`[Text] me -> ${chatTitle(key)}: ${text}`);
+    } catch (err) {
+        pendingAcks.delete(id);
+        updateMessageStatus(key, id, "failed", "not sent to radio");
+        log(`Error sending: ${err.name} - ${err.message}`);
+    }
+}
+
+// ---------- Nodes ----------
+
+const nodeEls = new Map(); // node num -> { li, details }
+let openNodeNum = null;
+
+function sortedNodes() {
+    return [...nodes.values()].sort((a, b) => {
+        if (a.num === myNodeNum) return -1;
+        if (b.num === myNodeNum) return 1;
+        const fa = metaFor(a.num).favorite ? 1 : 0;
+        const fb = metaFor(b.num).favorite ? 1 : 0;
+        if (fa !== fb) return fb - fa;
+        return (b.lastHeard || 0) - (a.lastHeard || 0);
+    });
+}
+
+function nodeSummary(n) {
+    const parts = [];
+    const meta = metaFor(n.num);
+    if (meta.alias && n.user?.longName) parts.push(n.user.longName);
+    parts.push(nodeId(n.num));
+    if (n.num === myNodeNum) parts.push("this radio");
+    else if (n.hopsAway !== undefined) parts.push(n.hopsAway === 0 ? "direct" : `${n.hopsAway} hop${n.hopsAway > 1 ? "s" : ""}`);
+    return parts.join(" · ");
+}
+
+function matchesSearch(n) {
+    const q = nodeSearch.value.trim().toLowerCase();
+    if (!q) return true;
+    const meta = metaFor(n.num);
+    return [meta.alias, meta.notes, n.user?.longName, n.user?.shortName, nodeId(n.num)]
+        .some((s) => s && s.toLowerCase().includes(q));
+}
+
+function buildNodeRow(num) {
+    const li = el("li");
+    const row = el("div", "row");
+    row.addEventListener("click", () => toggleNodeDetails(num));
+    li.appendChild(row);
+    const entry = { li, row, details: null };
+    nodeEls.set(num, entry);
+    return entry;
+}
+
+function fillNodeRow(entry, n) {
+    const meta = metaFor(n.num);
+    entry.li.className = n.num === myNodeNum ? "me" : "";
+    const title = el("div", "row-title", displayName(n.num));
+    if (meta.favorite) title.appendChild(el("span", "star", "★"));
+    const main = el("div", "row-main");
+    main.append(title, el("div", "row-sub", nodeSummary(n)));
+    const sideLines = [timeAgo(n.lastHeard)];
+    if (n.deviceMetrics?.batteryLevel !== undefined) {
+        const b = n.deviceMetrics.batteryLevel;
+        sideLines.push(b > 100 ? "powered" : `${b}%`);
+    }
+    const side = el("div", "row-side", sideLines.join("\n"));
+    side.style.whiteSpace = "pre-line";
+    entry.row.replaceChildren(el("div", "avatar", shortLabel(n.num)), main, side);
+    if (entry.details) fillNodeInfo(entry.details.querySelector(".info-grid"), n);
+}
+
+function renderNodes() {
+    const list = sortedNodes();
+    for (const n of list) {
+        const entry = nodeEls.get(n.num) || buildNodeRow(n.num);
+        fillNodeRow(entry, n);
+        entry.li.hidden = !matchesSearch(n);
+    }
+    // Reorder only while no edit form is open, so typing in the form is never interrupted.
+    if (openNodeNum === null) nodeListEl.replaceChildren(...list.map((n) => nodeEls.get(n.num).li));
+    else for (const n of list) if (!nodeEls.get(n.num).li.isConnected) nodeListEl.appendChild(nodeEls.get(n.num).li);
     nodeCountEl.textContent = String(nodes.size);
+    if (openChatKey?.startsWith("dm:")) renderChatSubtitle();
+}
+
+function fillNodeInfo(grid, n) {
+    const rows = [
+        ["Node ID", nodeId(n.num)],
+        ["Long name", n.user?.longName || "(unknown)"],
+        ["Short name", n.user?.shortName || ""],
+        ["Hardware", n.user ? hwName(n.user.hwModel) : ""],
+        ["Role", n.user ? DEVICE_ROLES[n.user.role] ?? String(n.user.role) : ""],
+        ["Hops", n.num === myNodeNum ? "this radio" : n.hopsAway === undefined ? "?" : String(n.hopsAway)],
+        ["SNR", n.snr ? `${n.snr.toFixed(1)} dB` : ""],
+        ["Battery", n.deviceMetrics?.batteryLevel !== undefined
+            ? `${n.deviceMetrics.batteryLevel > 100 ? "powered" : n.deviceMetrics.batteryLevel + "%"}${n.deviceMetrics.voltage ? ` (${n.deviceMetrics.voltage.toFixed(2)} V)` : ""}`
+            : ""],
+        ["Last heard", n.lastHeard ? `${new Date(n.lastHeard * 1000).toLocaleString()} (${timeAgo(n.lastHeard)})` : "never"],
+        ["Private DMs", n.user?.publicKey?.length ? "Yes, has a public key" : "No key yet, DMs use the channel key"],
+    ];
+    if (n.viaMqtt) rows.push(["Via", "MQTT"]);
+    const children = [];
+    for (const [label, value] of rows) {
+        if (!value) continue;
+        children.push(el("dt", "", label), el("dd", "", value));
+    }
+    const lat = n.position?.latitudeI;
+    const lon = n.position?.longitudeI;
+    if (lat && lon) {
+        const la = (lat / 1e7).toFixed(5);
+        const lo = (lon / 1e7).toFixed(5);
+        const dd = el("dd");
+        const a = el("a", "", `${la}, ${lo}`);
+        a.href = `https://www.openstreetmap.org/?mlat=${la}&mlon=${lo}#map=15/${la}/${lo}`;
+        a.target = "_blank";
+        a.rel = "noopener";
+        dd.appendChild(a);
+        children.push(el("dt", "", "Position"), dd);
+    }
+    grid.replaceChildren(...children);
+}
+
+function buildNodeDetails(num) {
+    const n = nodes.get(num);
+    const meta = metaFor(num);
+    const box = el("div", "node-details");
+    const grid = el("dl", "info-grid");
+    fillNodeInfo(grid, n);
+
+    const form = el("form", "node-form");
+    form.autocomplete = "off";
+
+    const aliasLabel = el("label", "", "Private name (only shown in this app)");
+    const alias = el("input");
+    alias.type = "text";
+    alias.maxLength = 40;
+    alias.placeholder = n.user?.longName || nodeId(num);
+    alias.value = meta.alias || "";
+    aliasLabel.appendChild(alias);
+
+    const notesLabel = el("label", "", "Notes");
+    const notes = el("textarea");
+    notes.placeholder = "Where it is, who owns it, anything else";
+    notes.value = meta.notes || "";
+    notesLabel.appendChild(notes);
+
+    const favLabel = el("label", "check");
+    const fav = el("input");
+    fav.type = "checkbox";
+    fav.checked = !!meta.favorite;
+    favLabel.append(fav, document.createTextNode("Favorite (pinned to the top)"));
+
+    const buttons = el("div", "buttons");
+    const save = el("button", "btn primary", "Save");
+    save.type = "submit";
+    const message = el("button", "btn", "Message");
+    message.type = "button";
+    message.hidden = num === myNodeNum;
+    const close = el("button", "btn", "Close");
+    close.type = "button";
+    const savedNote = el("span", "saved-note");
+    buttons.append(save, message, close, savedNote);
+
+    form.append(aliasLabel, notesLabel, favLabel, buttons);
+    form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const entry = {
+            alias: alias.value.trim(),
+            notes: notes.value.trim(),
+            favorite: fav.checked,
+        };
+        if (entry.alias || entry.notes || entry.favorite) nodeMeta[num] = entry;
+        else delete nodeMeta[num];
+        saveNodeMeta();
+        savedNote.textContent = "Saved";
+        setTimeout(() => (savedNote.textContent = ""), 2000);
+        refreshNames();
+    });
+    message.addEventListener("click", () => openChat(`dm:${num}`));
+    close.addEventListener("click", () => toggleNodeDetails(num));
+
+    box.append(grid, form);
+    return box;
+}
+
+function toggleNodeDetails(num) {
+    const wasOpen = openNodeNum === num;
+    if (openNodeNum !== null) {
+        const prev = nodeEls.get(openNodeNum);
+        prev?.details?.remove();
+        if (prev) prev.details = null;
+        openNodeNum = null;
+    }
+    if (!wasOpen) {
+        const entry = nodeEls.get(num);
+        entry.details = buildNodeDetails(num);
+        entry.li.appendChild(entry.details);
+        openNodeNum = num;
+    }
+    renderNodes();
+}
+
+// After a private name changes, redraw everything that shows node names.
+function refreshNames() {
+    renderNodes();
+    renderChatList();
+    if (openChatKey) {
+        $("chat-title").textContent = chatTitle(openChatKey);
+        renderChatSubtitle();
+        renderMessages();
+    }
+}
+
+// Remember names of known nodes so DMs and chats show names before the radio is connected.
+function cacheNodeName(n) {
+    if (!n.user) return;
+    const prev = cachedNodes[n.num];
+    if (prev?.longName === n.user.longName && prev?.shortName === n.user.shortName) return;
+    cachedNodes[n.num] = { longName: n.user.longName, shortName: n.user.shortName };
+    store.set("nodeNames", cachedNodes);
 }
 
 // ---------- Bluetooth ----------
@@ -166,24 +708,50 @@ async function drainFromRadio() {
     }
 }
 
+function requestConfig(id) {
+    configId = id;
+    writeToRadio({ payloadVariant: { case: "wantConfigId", value: id } })
+        .then(() => drainFromRadio())
+        .catch((err) => log(`Config request failed: ${err.message}`));
+}
+
 function handleFromRadio(msg) {
     const v = msg.payloadVariant;
     switch (v.case) {
         case "myInfo":
             myNodeNum = v.value.myNodeNum;
+            store.set("myNodeNum", myNodeNum);
             log(`My node: ${nodeId(myNodeNum)}`);
             break;
 
         case "nodeInfo":
             if (!myNodeNum) myNodeNum = v.value.num;
             nodes.set(v.value.num, v.value);
+            cacheNodeName(v.value);
             renderNodes();
             break;
 
+        case "channel": {
+            const ch = v.value;
+            if (ch.role === 0) channels.delete(ch.index); // disabled
+            else channels.set(ch.index, { index: ch.index, role: ch.role, name: ch.settings?.name || "" });
+            break;
+        }
+
         case "configCompleteId":
-            if (v.value === configId) {
-                log(`Config complete. ${nodes.size} node(s) in the node list.`);
-                updateStatus("Connected", "Node list loaded.");
+            if (v.value !== configId) break;
+            if (v.value === NONCE_ONLY_CONFIG) {
+                store.set("channels", [...channels.values()]);
+                renderChatList();
+                log(`Config loaded. ${channels.size} channel(s). Requesting node list...`);
+                requestConfig(NONCE_ONLY_NODES);
+            } else {
+                log(`Node list loaded. ${nodes.size} node(s).`);
+                updateStatus("Connected", "Ready.");
+                ready = true;
+                updateComposer();
+                renderChatList();
+                if (openChatKey) $("chat-title").textContent = chatTitle(openChatKey);
                 startHeartbeat();
             }
             break;
@@ -200,22 +768,68 @@ function handleFromRadio(msg) {
             log("Radio rebooted.");
             break;
 
+        case "config":
+        case "moduleConfig":
+            break; // part of the config download, not used yet
+
         default:
-            // Not needed for the node list, but logged so we can see the last thing before a disconnect.
+            // Logged so we can see the last thing before a disconnect.
             log(`Received ${v.case}${v.value?.payloadVariant?.case ? ` (${v.value.payloadVariant.case})` : ""}`);
             break;
     }
 }
 
+function touchNode(pkt) {
+    const known = nodes.get(pkt.from);
+    if (!known) return;
+    known.lastHeard = pkt.rxTime || Math.floor(Date.now() / 1000);
+    if (pkt.rxSnr) known.snr = pkt.rxSnr;
+}
+
 function handleMeshPacket(pkt) {
     if (pkt.payloadVariant.case !== "decoded") return; // encrypted for someone else
     const data = pkt.payloadVariant.value;
-    const from = nodes.get(pkt.from)?.user?.shortName || nodeId(pkt.from);
+    touchNode(pkt);
 
     switch (data.portnum) {
-        case Portnums.PortNum.TEXT_MESSAGE_APP:
-            log(`[Text] ${from}: ${new TextDecoder().decode(data.payload)}`);
+        case Portnums.PortNum.TEXT_MESSAGE_APP: {
+            const text = new TextDecoder().decode(data.payload);
+            const mine = pkt.from === myNodeNum;
+            let key;
+            if (pkt.to === BROADCAST_ADDR) key = `ch:${pkt.channel}`;
+            else if (pkt.to === myNodeNum) key = `dm:${pkt.from}`;
+            else if (mine) key = `dm:${pkt.to}`;
+            else break; // a DM between two other nodes
+            addMessage(key, {
+                id: pkt.id,
+                from: pkt.from,
+                to: pkt.to,
+                text,
+                time: pkt.rxTime ? pkt.rxTime * 1000 : Date.now(),
+                mine,
+                status: mine ? "sent" : undefined,
+            });
+            log(`[Text] ${displayName(pkt.from)} -> ${chatTitle(key)}: ${text}`);
             break;
+        }
+
+        case Portnums.PortNum.ROUTING_APP: {
+            const key = pendingAcks.get(data.requestId);
+            if (!key) break;
+            const routing = fromBinary(Mesh.RoutingSchema, data.payload);
+            const err = routing.variant.case === "errorReason" ? routing.variant.value : 0;
+            if (err) {
+                pendingAcks.delete(data.requestId);
+                updateMessageStatus(key, data.requestId, "failed", Mesh.Routing_Error[err] ?? String(err));
+            } else if (key.startsWith("dm:") && pkt.from === Number(key.slice(3))) {
+                pendingAcks.delete(data.requestId);
+                updateMessageStatus(key, data.requestId, "delivered");
+            } else {
+                // Our own radio heard another node rebroadcast it.
+                updateMessageStatus(key, data.requestId, "relayed");
+            }
+            break;
+        }
 
         case Portnums.PortNum.NODEINFO_APP: {
             // Live node announcements carry a User, not a NodeInfo.
@@ -225,20 +839,15 @@ function handleMeshPacket(pkt) {
             existing.lastHeard = pkt.rxTime || Math.floor(Date.now() / 1000);
             if (pkt.rxSnr) existing.snr = pkt.rxSnr;
             nodes.set(pkt.from, existing);
-            renderNodes();
+            cacheNodeName(existing);
             log(`[NodeInfo] ${user.longName} (${nodeId(pkt.from)})`);
             break;
         }
 
-        default: {
-            const known = nodes.get(pkt.from);
-            if (known) {
-                known.lastHeard = pkt.rxTime || Math.floor(Date.now() / 1000);
-                renderNodes();
-            }
+        default:
             break;
-        }
     }
+    renderNodes();
 }
 
 async function connect() {
@@ -252,6 +861,8 @@ async function connect() {
         device.addEventListener("gattserverdisconnected", onDisconnected);
         userWantsConnection = true;
         nodes.clear();
+        nodeEls.clear();
+        openNodeNum = null;
         renderNodes();
         await openLink();
     } catch (err) {
@@ -260,7 +871,7 @@ async function connect() {
     }
 }
 
-// Opens the link to the already-chosen radio and loads the node list.
+// Opens the link to the already-chosen radio and loads channels and the node list.
 // Used by the Connect button and by auto-reconnect.
 async function openLink() {
     const server = await device.gatt.connect();
@@ -276,16 +887,13 @@ async function openLink() {
     fromNum.addEventListener("characteristicvaluechanged", onFromNum); // same function, so never added twice
     await gattOp("subscribe fromNum", () => fromNum.startNotifications());
 
-    myNodeNum = 0;
-    configId = NONCE_ONLY_NODES;
-    updateStatus("Syncing...", "Requesting node list from radio...");
+    updateStatus("Syncing...", "Requesting channels from radio...");
+    configId = NONCE_ONLY_CONFIG;
     await writeToRadio({ payloadVariant: { case: "wantConfigId", value: configId } });
     await drainFromRadio();
 
     reconnectAttempts = 0;
     connectBtn.disabled = true;
-    commandInput.disabled = false;
-    sendBtn.disabled = false;
 }
 
 function onFromNum() {
@@ -294,7 +902,7 @@ function onFromNum() {
 
 // The link between this phone and the Heltec drops every so often (the official Meshtastic
 // web client does the same), so we reconnect by ourselves instead of making you press Connect.
-const RECONNECT_DELAYS_SECS = [1, 2, 5, 10, 20, 30];
+const RECONNECT_DELAYS_SECS = [ 20, 30, 60, 300];
 let userWantsConnection = false;
 let reconnectAttempts = 0;
 let reconnectTimer;
@@ -339,49 +947,17 @@ function startHeartbeat() {
 function onDisconnected() {
     clearInterval(heartbeatTimer);
     toRadio = fromRadio = fromNum = undefined;
+    ready = false;
+    updateComposer();
     const secs = connectedAt ? Math.round((Date.now() - connectedAt) / 1000) : 0;
     updateStatus("Disconnected", `Connection lost after ${secs}s.`);
     connectBtn.disabled = false;
-    commandInput.disabled = true;
-    sendBtn.disabled = true;
     scheduleReconnect();
-}
-
-async function sendText() {
-    const text = commandInput.value.trim();
-    if (!text || !toRadio) {
-        log("Error: Cannot send. Not connected or message empty.");
-        return;
-    }
-    try {
-        await writeToRadio({
-            payloadVariant: {
-                case: "packet",
-                value: {
-                    to: BROADCAST_ADDR,
-                    channel: 0,
-                    wantAck: true,
-                    id: crypto.getRandomValues(new Uint32Array(1))[0],
-                    payloadVariant: {
-                        case: "decoded",
-                        value: {
-                            portnum: Portnums.PortNum.TEXT_MESSAGE_APP,
-                            payload: new TextEncoder().encode(text),
-                        },
-                    },
-                },
-            },
-        });
-        log(`[Text] me: ${text}`);
-        commandInput.value = "";
-    } catch (err) {
-        log(`Error sending: ${err.name} - ${err.message}`);
-    }
 }
 
 // ---------- UI wiring ----------
 
-log(`otterNet loaded from ${location.origin}`);
+log(`otterNet v${APP_VERSION} loaded from ${location.origin}`);
 if (location.protocol === "file:") {
     updateStatus("Error", "The page was opened as a file (file://). Serve it from a web server over https:// instead, e.g. GitHub Pages or Netlify.");
     connectBtn.disabled = true;
@@ -406,11 +982,39 @@ if (location.protocol === "file:") {
 }
 
 connectBtn.addEventListener("click", connect);
-sendBtn.addEventListener("click", sendText);
-commandInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") sendText();
+
+for (const btn of document.querySelectorAll("#tabs .tab")) {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+}
+
+$("composer").addEventListener("submit", (e) => {
+    e.preventDefault();
+    sendText();
 });
-document.getElementById("clear-btn").addEventListener("click", () => {
+commandInput.addEventListener("input", updateComposer);
+
+// The back arrow, and Android's back button, close the open chat.
+$("chat-back").addEventListener("click", () => {
+    if (history.state?.chat) history.back();
+    else closeChat();
+});
+window.addEventListener("popstate", (e) => {
+    if (e.state?.chat) openChat(e.state.chat, { push: false });
+    else if (openChatKey) closeChat();
+});
+history.replaceState(null, "");
+
+nodeSearch.addEventListener("input", renderNodes);
+
+$("clear-btn").addEventListener("click", () => {
     outputLog.replaceChildren();
 });
-setInterval(renderNodes, 30000); // keep "last heard" fresh
+
+setInterval(() => {
+    // keep "last heard" and message times fresh
+    renderNodes();
+    renderChatList();
+}, 30000);
+
+renderChatList();
+updateComposer();
