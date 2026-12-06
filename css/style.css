@@ -82,6 +82,18 @@ header {
     cursor: not-allowed;
 }
 
+#input-area {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 15px;
+    align-items: center;
+}
+
+#input-area #command-input {
+    flex-grow: 1;
+    margin: 0;
+}
+
 .hint {
     font-size: 0.8em;
     color: #888;
@@ -123,6 +135,8 @@ button.secondary {
 
 .table-wrap {
     overflow-x: auto;
+    overflow-y: auto;
+    max-height: 400px;
 }
 
 #node-table {
