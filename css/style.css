@@ -334,6 +334,46 @@ h1 .version {
     cursor: not-allowed;
 }
 
+/* Dropdown menus: the list floats over the messages instead of pushing them down */
+.menu {
+    position: relative;
+}
+
+.menu-btn[aria-expanded="true"] {
+    background-color: #03dac6;
+    color: #000;
+}
+
+.menu-list {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 20;
+    min-width: 170px;
+    display: flex;
+    flex-direction: column;
+    padding: 4px 0;
+    background-color: #1e1e1e;
+    border: 1px solid #444;
+    border-radius: 8px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
+}
+
+.menu-item {
+    padding: 11px 16px;
+    border: none;
+    background: none;
+    color: #e0e0e0;
+    text-align: left;
+    cursor: pointer;
+}
+
+.menu-item:hover,
+.menu-item:focus-visible {
+    background-color: #2c2c2c;
+    outline: none;
+}
+
 #composer {
     display: flex;
     gap: 8px;

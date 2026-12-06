@@ -23,7 +23,7 @@
 //           and a favorite star, or start a DM.
 //   Log   - the console log.
 
-const APP_VERSION = "1.5.0";
+const APP_VERSION = "1.6.0";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -47,14 +47,26 @@ const BATCH_RE = /^\^(?:(\d+)\/(\d+))?(?:\s|$)/;
 // A resent part with the same number and text within this window is a repeat, not a new message.
 const BATCH_REPEAT_WINDOW_MS = 5 * 60 * 1000;
 
-// Quick-command buttons, shown above the messages in a DM with an otterNet server
-// (a node whose own long name starts with "otterNet", any case). Tapping one sends
-// its text like a typed message. Add, remove or reorder buttons here.
-const SERVER_COMMANDS = [
-    { label: "Ping", text: "/ping" },
-    { label: "Telemetry", text: "/telemetry" },
-    { label: "Stats", text: "/stats" },
-    { label: "Msgs", text: "/msgs" },
+// Command menus, shown above the messages in a DM with an otterNet server
+// (a node whose own long name starts with "otterNet", any case). Each menu drops down
+// over the messages; tapping an item sends its text like a typed message.
+// `confirm` asks first, for commands that disrupt the server. Add, remove or reorder here.
+const SERVER_MENUS = [
+    {
+        label: "System",
+        items: [
+            { label: "Ping", text: "/ping" },
+            { label: "Telemetry", text: "/telemetry" },
+            { label: "Reboot Pico", text: "/rebootPico", confirm: "Reboot the server's Pico? It will be offline for a few seconds." },
+        ],
+    },
+    {
+        label: "Messages",
+        items: [
+            { label: "Stats", text: "/stats" },
+            { label: "Msgs", text: "/msgs" },
+        ],
+    },
 ];
 
 const DEVICE_ROLES = ["Client", "Client mute", "Router", "Router client", "Repeater", "Tracker",
@@ -341,21 +353,66 @@ function isOtterNetServer(num) {
     return /^otternet/i.test(longName);
 }
 
-for (const cmd of SERVER_COMMANDS) {
-    const btn = el("button", "chip", cmd.label);
-    btn.type = "button";
-    btn.title = `Send ${cmd.text}`;
-    btn.addEventListener("click", () => {
-        if (openChatKey) sendMessage(openChatKey, cmd.text);
-    });
-    commandBar.appendChild(btn);
+let openMenu = null; // the .menu element whose list is showing
+
+function closeMenus() {
+    if (!openMenu) return;
+    openMenu.querySelector(".menu-list").hidden = true;
+    openMenu.querySelector(".menu-btn").setAttribute("aria-expanded", "false");
+    openMenu = null;
 }
+
+function toggleMenu(menu) {
+    const wasOpen = openMenu === menu;
+    closeMenus();
+    if (wasOpen) return;
+    menu.querySelector(".menu-list").hidden = false;
+    menu.querySelector(".menu-btn").setAttribute("aria-expanded", "true");
+    openMenu = menu;
+}
+
+for (const def of SERVER_MENUS) {
+    const menu = el("div", "menu");
+    const btn = el("button", "chip menu-btn", `${def.label} ▾`);
+    btn.type = "button";
+    btn.setAttribute("aria-haspopup", "menu");
+    btn.setAttribute("aria-expanded", "false");
+    btn.addEventListener("click", () => toggleMenu(menu));
+
+    const list = el("div", "menu-list");
+    list.setAttribute("role", "menu");
+    list.hidden = true;
+    for (const item of def.items) {
+        const itemBtn = el("button", "menu-item", item.label);
+        itemBtn.type = "button";
+        itemBtn.setAttribute("role", "menuitem");
+        itemBtn.title = `Send ${item.text}`;
+        itemBtn.addEventListener("click", () => {
+            closeMenus();
+            if (!openChatKey) return;
+            if (item.confirm && !confirm(item.confirm)) return;
+            sendMessage(openChatKey, item.text);
+        });
+        list.appendChild(itemBtn);
+    }
+    menu.append(btn, list);
+    commandBar.appendChild(menu);
+}
+
+// A tap anywhere outside the open menu, or Escape, closes it.
+document.addEventListener("click", (e) => {
+    if (openMenu && !openMenu.contains(e.target)) closeMenus();
+});
+document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeMenus();
+});
 
 // Show the bar only in a DM with an otterNet server, and enable it only when we can send.
 function renderCommandBar() {
     const show = !!openChatKey?.startsWith("dm:") && isOtterNetServer(Number(openChatKey.slice(3)));
     commandBar.hidden = !show;
-    for (const btn of commandBar.children) btn.disabled = !ready;
+    for (const btn of commandBar.querySelectorAll(".menu-btn")) btn.disabled = !ready;
+    if (!show || !ready) closeMenus();
 }
 
 function statusText(m) {
