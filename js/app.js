@@ -23,7 +23,7 @@
 //           and a favorite star, or start a DM.
 //   Log   - the console log.
 
-const APP_VERSION = "1.4.0";
+const APP_VERSION = "1.5.0";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -47,6 +47,16 @@ const BATCH_RE = /^\^(?:(\d+)\/(\d+))?(?:\s|$)/;
 // A resent part with the same number and text within this window is a repeat, not a new message.
 const BATCH_REPEAT_WINDOW_MS = 5 * 60 * 1000;
 
+// Quick-command buttons, shown above the messages in a DM with an otterNet server
+// (a node whose own long name starts with "otterNet", any case). Tapping one sends
+// its text like a typed message. Add, remove or reorder buttons here.
+const SERVER_COMMANDS = [
+    { label: "Ping", text: "/ping" },
+    { label: "Telemetry", text: "/telemetry" },
+    { label: "Stats", text: "/stats" },
+    { label: "Msgs", text: "/msgs" },
+];
+
 const DEVICE_ROLES = ["Client", "Client mute", "Router", "Router client", "Repeater", "Tracker",
     "Sensor", "TAK", "Client hidden", "Lost and found", "TAK tracker", "Router late", "Client base"];
 
@@ -67,6 +77,7 @@ const messagesEl = $("messages");
 const nodeListEl = $("node-list");
 const nodeSearch = $("node-search");
 const byteCountEl = $("byte-count");
+const commandBar = $("server-commands");
 
 $("app-version").textContent = `v${APP_VERSION}`;
 
@@ -320,6 +331,31 @@ function renderChatSubtitle() {
         sub = parts.join(" · ");
     }
     $("chat-subtitle").textContent = sub;
+    renderCommandBar();
+}
+
+// ---------- otterNet server commands ----------
+
+function isOtterNetServer(num) {
+    const longName = nodes.get(num)?.user?.longName || cachedNodes[num]?.longName || "";
+    return /^otternet/i.test(longName);
+}
+
+for (const cmd of SERVER_COMMANDS) {
+    const btn = el("button", "chip", cmd.label);
+    btn.type = "button";
+    btn.title = `Send ${cmd.text}`;
+    btn.addEventListener("click", () => {
+        if (openChatKey) sendMessage(openChatKey, cmd.text);
+    });
+    commandBar.appendChild(btn);
+}
+
+// Show the bar only in a DM with an otterNet server, and enable it only when we can send.
+function renderCommandBar() {
+    const show = !!openChatKey?.startsWith("dm:") && isOtterNetServer(Number(openChatKey.slice(3)));
+    commandBar.hidden = !show;
+    for (const btn of commandBar.children) btn.disabled = !ready;
 }
 
 function statusText(m) {
@@ -392,20 +428,30 @@ function updateComposer() {
     byteCountEl.textContent = bytes ? `${bytes} / ${MAX_TEXT_BYTES} bytes` : "";
     byteCountEl.classList.toggle("over", bytes > MAX_TEXT_BYTES);
     sendBtn.disabled = !ready || bytes === 0 || bytes > MAX_TEXT_BYTES;
+    renderCommandBar();
 }
 
-async function sendText() {
+// Send what's in the message box to the open chat.
+function sendText() {
     const text = commandInput.value.trim();
     if (!openChatKey || !text) return;
+    if (!sendMessage(openChatKey, text)) return;
+    commandInput.value = "";
+    updateComposer();
+}
+
+// Send `text` to the chat `key`. Returns false if it couldn't be sent at all
+// (not connected or too long); otherwise the message shows in the chat right away
+// and its status updates as the radio reports back.
+function sendMessage(key, text) {
     if (!toRadio || !ready) {
         log("Error: Cannot send. Not connected.");
-        return;
+        return false;
     }
     if (new TextEncoder().encode(text).length > MAX_TEXT_BYTES) {
         log(`Error: Message is longer than ${MAX_TEXT_BYTES} bytes.`);
-        return;
+        return false;
     }
-    const key = openChatKey;
     const [kind, idStr] = key.split(":");
     const to = kind === "ch" ? BROADCAST_ADDR : Number(idStr);
     const channel = kind === "ch" ? Number(idStr) : 0;
@@ -413,35 +459,35 @@ async function sendText() {
 
     addMessage(key, { id, from: myNodeNum, to, text, time: Date.now(), mine: true, status: "sending" });
     pendingAcks.set(id, key);
-    commandInput.value = "";
-    updateComposer();
 
-    try {
-        await writeToRadio({
-            payloadVariant: {
-                case: "packet",
-                value: {
-                    to,
-                    channel,
-                    wantAck: true,
-                    id,
-                    payloadVariant: {
-                        case: "decoded",
-                        value: {
-                            portnum: Portnums.PortNum.TEXT_MESSAGE_APP,
-                            payload: new TextEncoder().encode(text),
-                        },
+    writeToRadio({
+        payloadVariant: {
+            case: "packet",
+            value: {
+                to,
+                channel,
+                wantAck: true,
+                id,
+                payloadVariant: {
+                    case: "decoded",
+                    value: {
+                        portnum: Portnums.PortNum.TEXT_MESSAGE_APP,
+                        payload: new TextEncoder().encode(text),
                     },
                 },
             },
+        },
+    })
+        .then(() => {
+            updateMessageStatus(key, id, "sent");
+            log(`[Text] me -> ${chatTitle(key)}: ${text}`);
+        })
+        .catch((err) => {
+            pendingAcks.delete(id);
+            updateMessageStatus(key, id, "failed", "not sent to radio");
+            log(`Error sending: ${err.name} - ${err.message}`);
         });
-        updateMessageStatus(key, id, "sent");
-        log(`[Text] me -> ${chatTitle(key)}: ${text}`);
-    } catch (err) {
-        pendingAcks.delete(id);
-        updateMessageStatus(key, id, "failed", "not sent to radio");
-        log(`Error sending: ${err.name} - ${err.message}`);
-    }
+    return true;
 }
 
 // ---------- Batch replies ----------

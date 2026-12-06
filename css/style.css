@@ -301,6 +301,39 @@ h1 .version {
     color: #ff8a9a;
 }
 
+/* Quick-command buttons, shown in a DM with an otterNet server */
+.command-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 0;
+    border-bottom: 1px solid #333;
+}
+
+.command-bar:not([hidden]) ~ #messages {
+    height: calc(100vh - 304px);
+}
+
+.chip {
+    padding: 6px 14px;
+    border: 1px solid #03dac6;
+    border-radius: 16px;
+    background: none;
+    color: #03dac6;
+    cursor: pointer;
+}
+
+.chip:active {
+    background-color: #03dac6;
+    color: #000;
+}
+
+.chip:disabled {
+    border-color: #444;
+    color: #666;
+    cursor: not-allowed;
+}
+
 #composer {
     display: flex;
     gap: 8px;

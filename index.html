@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.4.0">
+    <meta name="version" content="1.5.0">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -37,7 +37,7 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.4.0</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.5.0</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
@@ -63,6 +63,7 @@
                             <div id="chat-subtitle" class="sub"></div>
                         </div>
                     </div>
+                    <div id="server-commands" class="command-bar" hidden></div>
                     <div id="messages"></div>
                     <form id="composer" autocomplete="off">
                         <input type="text" id="command-input" placeholder="Connect to send messages" enterkeyhint="send" disabled>
