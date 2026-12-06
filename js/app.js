@@ -250,35 +250,74 @@ async function connect() {
         });
         log(`Device selected: ${device.name}`);
         device.addEventListener("gattserverdisconnected", onDisconnected);
-
-        const server = await device.gatt.connect();
-        log("Connected to GATT server.");
-        connectedAt = Date.now();
-
-        const service = await server.getPrimaryService(MESH_SERVICE);
-        toRadio = await service.getCharacteristic(TORADIO_UUID);
-        fromRadio = await service.getCharacteristic(FROMRADIO_UUID);
-        fromNum = await service.getCharacteristic(FROMNUM_UUID);
-        log("Found Meshtastic service and characteristics.");
-
-        fromNum.addEventListener("characteristicvaluechanged", () => drainFromRadio());
-        await gattOp("subscribe fromNum", () => fromNum.startNotifications());
-
+        userWantsConnection = true;
         nodes.clear();
-        renderNodes();        
-        myNodeNum = 0;
-        configId = NONCE_ONLY_NODES; 
-        updateStatus("Syncing...", "Requesting node list from radio...");
-        await writeToRadio({ payloadVariant: { case: "wantConfigId", value: configId } });
-        await drainFromRadio();
-
-        connectBtn.disabled = true;
-        commandInput.disabled = false;
-        sendBtn.disabled = false;
+        renderNodes();
+        await openLink();
     } catch (err) {
         log(`CRITICAL ERROR: ${err.name} - ${err.message}`);
         updateStatus("Error", err.message);
     }
+}
+
+// Opens the link to the already-chosen radio and loads the node list.
+// Used by the Connect button and by auto-reconnect.
+async function openLink() {
+    const server = await device.gatt.connect();
+    log("Connected to GATT server.");
+    connectedAt = Date.now();
+
+    const service = await server.getPrimaryService(MESH_SERVICE);
+    toRadio = await service.getCharacteristic(TORADIO_UUID);
+    fromRadio = await service.getCharacteristic(FROMRADIO_UUID);
+    fromNum = await service.getCharacteristic(FROMNUM_UUID);
+    log("Found Meshtastic service and characteristics.");
+
+    fromNum.addEventListener("characteristicvaluechanged", onFromNum); // same function, so never added twice
+    await gattOp("subscribe fromNum", () => fromNum.startNotifications());
+
+    myNodeNum = 0;
+    configId = NONCE_ONLY_NODES;
+    updateStatus("Syncing...", "Requesting node list from radio...");
+    await writeToRadio({ payloadVariant: { case: "wantConfigId", value: configId } });
+    await drainFromRadio();
+
+    reconnectAttempts = 0;
+    connectBtn.disabled = true;
+    commandInput.disabled = false;
+    sendBtn.disabled = false;
+}
+
+function onFromNum() {
+    drainFromRadio();
+}
+
+// The link between this phone and the Heltec drops every so often (the official Meshtastic
+// web client does the same), so we reconnect by ourselves instead of making you press Connect.
+const RECONNECT_DELAYS_SECS = [1, 2, 5, 10, 20, 30];
+let userWantsConnection = false;
+let reconnectAttempts = 0;
+let reconnectTimer;
+
+function scheduleReconnect() {
+    if (!userWantsConnection || !device) return;
+    if (reconnectAttempts >= RECONNECT_DELAYS_SECS.length) {
+        updateStatus("Disconnected", "Gave up reconnecting. Press Connect to try again.");
+        return;
+    }
+    const delay = RECONNECT_DELAYS_SECS[reconnectAttempts++];
+    log(`Reconnecting in ${delay}s (attempt ${reconnectAttempts} of ${RECONNECT_DELAYS_SECS.length})...`);
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(async () => {
+        if (device.gatt.connected) return;
+        try {
+            updateStatus("Connecting...", "Reconnecting to the radio...");
+            await openLink();
+        } catch (err) {
+            log(`Reconnect failed: ${err.message}`);
+            if (!device.gatt.connected) scheduleReconnect();
+        }
+    }, delay * 1000);
 }
 
 // Heartbeat: a tiny keepalive message to the radio, every HEARTBEAT_SECS seconds (0 = off).
@@ -305,6 +344,7 @@ function onDisconnected() {
     connectBtn.disabled = false;
     commandInput.disabled = true;
     sendBtn.disabled = true;
+    scheduleReconnect();
 }
 
 async function sendText() {
