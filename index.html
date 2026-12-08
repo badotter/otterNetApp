@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.7.0">
+    <meta name="version" content="1.8.0">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -37,7 +37,7 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.7.0</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.8.0</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
@@ -53,7 +53,7 @@
             <section id="tab-chats" class="tab-panel" role="tabpanel">
                 <div id="chat-list-view">
                     <ul id="chat-list" class="list"></ul>
-                    <p class="hint">Start a DM from the Nodes tab: open a node and tap Message.</p>
+                    <p class="hint">Start a DM from the Nodes tab: open a node and tap Message. Or open an otterNet server's chat and use its DM menu to send through the server.</p>
                 </div>
 
                 <div id="chat-view" hidden>
@@ -67,6 +67,7 @@
                     <div id="server-commands" class="command-bar" hidden></div>
                     <div id="messages"></div>
                     <form id="composer" autocomplete="off">
+                        <button type="button" id="via-btn" class="chip via-chip" aria-pressed="false" hidden>via otterNet</button>
                         <input type="text" id="command-input" placeholder="Connect to send messages" enterkeyhint="send" disabled>
                         <button id="send-btn" type="submit" disabled>Send</button>
                     </form>

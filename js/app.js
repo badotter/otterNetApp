@@ -22,8 +22,15 @@
 //           a private name (shown everywhere in this app, never sent to the mesh), notes,
 //           and a favorite star, or start a DM.
 //   Log   - the console log.
+//
+// otterNet DMs (1.8.0): in a DM with an otterNet server, the DM menu lists the nodes you
+// have given private names. Picking one opens your normal chat with them with "via otterNet"
+// switched on: messages then go to the server as "/dm !<node> <text>", which stores them
+// and passes them on (now, or when the other person checks their inbox). DMs arriving that
+// way ("#dm <id> !<from> <unix time> <text>" batch lines from the server) land in the chat
+// with the person who wrote them. The app checks the inbox by itself on connecting.
 
-const APP_VERSION = "1.7.0";
+const APP_VERSION = "1.8.0";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -38,6 +45,11 @@ const NONCE_ONLY_CONFIG = 69420; // config and channels, no node list
 const NONCE_ONLY_NODES = 69421; // node list only
 const MAX_TEXT_BYTES = 200; // Meshtastic text messages are limited to about 200 bytes
 const MAX_MESSAGES_PER_CHAT = 300;
+// "/dm !xxxxxxxx " takes 14 bytes; the server caps the text itself at 180.
+const DM_MAX_TEXT_BYTES = 180;
+// Log every mesh packet the radio hands us, and why any is dropped (added in 1.7.1 to
+// debug replies that reached the radio but not the app). Set false once it's quiet.
+const LOG_PACKETS = true;
 
 // otterNet batch replies: the server sends a multi-part reply one part at a time as
 // "^i/N text" (or "^ text" for a single part) and waits for "/ack i of N" before sending
@@ -51,7 +63,19 @@ const BATCH_REPEAT_WINDOW_MS = 5 * 60 * 1000;
 // (a node whose own long name starts with "otterNet", any case). Each menu drops down
 // over the messages; tapping an item sends its text like a typed message.
 // `confirm` asks first, for commands that disrupt the server. Add, remove or reorder here.
+// `items` may be a function (rebuilt each time the menu opens), and an item may have an
+// `action(serverNum)` instead of `text`, or be `disabled` (shown greyed out, as a note).
 const SERVER_MENUS = [
+    {
+        label: "DM",
+        items: () => {
+            const named = namedNodes();
+            const list = named.map((num) => ({ label: metaFor(num).alias, action: (server) => startOtterDM(num, server) }));
+            if (!named.length) list.push({ label: "No named nodes yet. Give one a private name in the Nodes tab.", disabled: true });
+            list.push({ label: "Check inbox", action: (server) => checkInbox(server, true) });
+            return list;
+        },
+    },
     {
         label: "System",
         items: [
@@ -90,6 +114,7 @@ const nodeListEl = $("node-list");
 const nodeSearch = $("node-search");
 const byteCountEl = $("byte-count");
 const commandBar = $("server-commands");
+const viaBtn = $("via-btn");
 
 $("app-version").textContent = `v${APP_VERSION}`;
 
@@ -319,6 +344,10 @@ function openChat(key, { push = true } = {}) {
     markRead(key);
     updateComposer();
     if (push) history.pushState({ chat: key }, "");
+    const num = Number(key.slice(3));
+    if (key.startsWith("dm:") && isOtterNetServer(num) && Date.now() - (lastInboxCheck.get(num) || 0) > INBOX_RECHECK_MS) {
+        checkInbox(num);
+    }
 }
 
 function closeChat() {
@@ -371,30 +400,44 @@ function toggleMenu(menu) {
     openMenu = menu;
 }
 
+function fillMenu(def, list) {
+    const items = typeof def.items === "function" ? def.items() : def.items;
+    list.replaceChildren(
+        ...items.map((item) => {
+            const itemBtn = el("button", "menu-item", item.label);
+            itemBtn.type = "button";
+            itemBtn.setAttribute("role", "menuitem");
+            if (item.disabled) {
+                itemBtn.disabled = true;
+                return itemBtn;
+            }
+            if (item.text) itemBtn.title = `Send ${item.text}`;
+            itemBtn.addEventListener("click", () => {
+                closeMenus();
+                if (!openChatKey) return;
+                if (item.confirm && !confirm(item.confirm)) return;
+                if (item.action) item.action(Number(openChatKey.slice(3)));
+                else sendMessage(openChatKey, item.text);
+            });
+            return itemBtn;
+        })
+    );
+}
+
 for (const def of SERVER_MENUS) {
     const menu = el("div", "menu");
     const btn = el("button", "chip menu-btn", `${def.label} ▾`);
     btn.type = "button";
     btn.setAttribute("aria-haspopup", "menu");
     btn.setAttribute("aria-expanded", "false");
-    btn.addEventListener("click", () => toggleMenu(menu));
 
     const list = el("div", "menu-list");
     list.setAttribute("role", "menu");
     list.hidden = true;
-    for (const item of def.items) {
-        const itemBtn = el("button", "menu-item", item.label);
-        itemBtn.type = "button";
-        itemBtn.setAttribute("role", "menuitem");
-        itemBtn.title = `Send ${item.text}`;
-        itemBtn.addEventListener("click", () => {
-            closeMenus();
-            if (!openChatKey) return;
-            if (item.confirm && !confirm(item.confirm)) return;
-            sendMessage(openChatKey, item.text);
-        });
-        list.appendChild(itemBtn);
-    }
+    btn.addEventListener("click", () => {
+        if (openMenu !== menu) fillMenu(def, list);
+        toggleMenu(menu);
+    });
     menu.append(btn, list);
     commandBar.appendChild(menu);
 }
@@ -420,6 +463,8 @@ function statusText(m) {
         case "sending": return "sending…";
         case "sent": return "✓ sent";
         case "relayed": return "✓ heard by mesh";
+        case "server": return "✓ reached otterNet";
+        case "saved": return "✓ saved on otterNet";
         case "delivered": return "✓✓ delivered";
         case "failed": return `✗ failed${m.error ? ` (${m.error})` : ""}`;
         case "unknown": return "? no answer";
@@ -434,6 +479,7 @@ function messageEl(key, m) {
     div.appendChild(document.createTextNode(m.text));
     const metaText = m.batch ? `${m.batch.index}/${m.batch.total} · ${clockTime(m.time)}` : clockTime(m.time);
     const meta = el("div", m.status === "failed" ? "msg-meta failed" : "msg-meta", metaText);
+    if (m.via) meta.textContent += " · via otterNet";
     if (m.mine) meta.textContent += `  ${statusText(m)}`;
     div.appendChild(meta);
     return div;
@@ -467,6 +513,8 @@ function updateMessageStatus(key, id, status, error) {
     if (!m) return;
     // Never downgrade "delivered" to a weaker status.
     if (m.status === "delivered" && status !== "failed") return;
+    // A late radio ack ("relayed") must not undo "reached/saved on otterNet".
+    if ((m.status === "server" || m.status === "saved") && !["saved", "delivered", "failed"].includes(status)) return;
     m.status = status;
     m.error = error;
     saveConversations();
@@ -477,14 +525,17 @@ function updateMessageStatus(key, id, status, error) {
 }
 
 function updateComposer() {
+    renderViaButton();
+    const via = viaServerFor(openChatKey);
+    const limit = via ? DM_MAX_TEXT_BYTES : MAX_TEXT_BYTES;
     commandInput.disabled = !ready;
     commandInput.placeholder = ready
-        ? `Message ${openChatKey ? chatTitle(openChatKey) : ""}`
+        ? `Message ${openChatKey ? chatTitle(openChatKey) : ""}${via ? " via otterNet" : ""}`
         : "Connect to send messages";
     const bytes = new TextEncoder().encode(commandInput.value).length;
-    byteCountEl.textContent = bytes ? `${bytes} / ${MAX_TEXT_BYTES} bytes` : "";
-    byteCountEl.classList.toggle("over", bytes > MAX_TEXT_BYTES);
-    sendBtn.disabled = !ready || bytes === 0 || bytes > MAX_TEXT_BYTES;
+    byteCountEl.textContent = bytes ? `${bytes} / ${limit} bytes` : "";
+    byteCountEl.classList.toggle("over", bytes > limit);
+    sendBtn.disabled = !ready || bytes === 0 || bytes > limit;
     renderCommandBar();
 }
 
@@ -492,7 +543,8 @@ function updateComposer() {
 function sendText() {
     const text = commandInput.value.trim();
     if (!openChatKey || !text) return;
-    if (!sendMessage(openChatKey, text)) return;
+    const sent = viaServerFor(openChatKey) ? sendViaServer(openChatKey, text) : sendMessage(openChatKey, text);
+    if (!sent) return;
     commandInput.value = "";
     updateComposer();
 }
@@ -560,7 +612,11 @@ function parseBatch(text) {
 // Tell the server we got part `index` of `total`, so it sends the next one.
 // Sent as a DM on channel 0, like the old client firmware did. Not shown in the chat.
 function sendBatchAck(to, index, total) {
-    const text = `/ack ${index} of ${total}`;
+    sendHiddenText(to, `/ack ${index} of ${total}`, "[Batch]");
+}
+
+// Send `text` as a DM that is not shown in any chat (protocol chatter), and log it.
+function sendHiddenText(to, text, tag) {
     writeToRadio({
         payloadVariant: {
             case: "packet",
@@ -579,8 +635,173 @@ function sendBatchAck(to, index, total) {
             },
         },
     })
-        .then(() => log(`[Batch] me -> ${displayName(to)}: ${text}`))
-        .catch((err) => log(`[Batch] Could not send "${text}": ${err.message}`));
+        .then(() => log(`${tag} me -> ${displayName(to)}: ${text}`))
+        .catch((err) => log(`${tag} Could not send "${text}": ${err.message}`));
+}
+
+// ---------- otterNet DMs (store and forward through a server) ----------
+
+const lastInboxCheck = new Map(); // server num -> ms
+const INBOX_RECHECK_MS = 60 * 1000; // opening the server chat checks again after this long
+
+// The server to send through when a chat has none chosen: the otterNet server heard most recently.
+function defaultServer() {
+    const servers = [...nodes.values()].filter((n) => n.num !== myNodeNum && isOtterNetServer(n.num));
+    servers.sort((a, b) => (b.lastHeard || 0) - (a.lastHeard || 0));
+    if (servers.length) return servers[0].num;
+    const cached = Object.keys(cachedNodes).map(Number).find((num) => isOtterNetServer(num));
+    return cached ?? null;
+}
+
+// Nodes with a private name, for the DM menu: not ourselves, not servers, sorted by name.
+function namedNodes() {
+    return Object.keys(nodeMeta)
+        .map(Number)
+        .filter((num) => metaFor(num).alias && num !== myNodeNum && !isOtterNetServer(num))
+        .sort((a, b) => metaFor(a).alias.localeCompare(metaFor(b).alias));
+}
+
+// The server a DM chat sends through, or null for a normal radio DM.
+function viaServerFor(key) {
+    if (!key?.startsWith("dm:")) return null;
+    return conversations[key]?.via || null;
+}
+
+function startOtterDM(num, server) {
+    const key = `dm:${num}`;
+    getConversation(key).via = server;
+    saveConversations();
+    openChat(key);
+}
+
+// The "via otterNet" button in the composer: shown in DM chats with people (not with a
+// server) whenever there is a server to send through. Tap to switch.
+function renderViaButton() {
+    const key = openChatKey;
+    const num = key?.startsWith("dm:") ? Number(key.slice(3)) : null;
+    const server = num === null || isOtterNetServer(num) ? null : viaServerFor(key) || defaultServer();
+    viaBtn.hidden = server === null;
+    if (server === null) return;
+    const on = !!viaServerFor(key);
+    viaBtn.setAttribute("aria-pressed", String(on));
+    viaBtn.title = on
+        ? `Sending through ${displayName(server)}: stored there if ${displayName(num)} is out of reach. Tap for a direct radio DM.`
+        : `Sending straight to ${displayName(num)}'s radio. Tap to send through ${displayName(server)} instead.`;
+}
+
+viaBtn.addEventListener("click", () => {
+    if (!openChatKey) return;
+    const conv = getConversation(openChatKey);
+    conv.via = conv.via ? null : defaultServer();
+    saveConversations();
+    updateComposer();
+});
+
+// Send `text` to the person in chat `key` through their chat's otterNet server.
+// Shown in that person's chat right away; the server's "dm saved" reply marks it saved.
+function sendViaServer(key, text) {
+    if (!toRadio || !ready) {
+        log("Error: Cannot send. Not connected.");
+        return false;
+    }
+    if (new TextEncoder().encode(text).length > DM_MAX_TEXT_BYTES) {
+        log(`Error: otterNet DMs are limited to ${DM_MAX_TEXT_BYTES} bytes.`);
+        return false;
+    }
+    const server = viaServerFor(key);
+    const to = Number(key.slice(3));
+    const id = crypto.getRandomValues(new Uint32Array(1))[0];
+    const command = `/dm ${nodeId(to)} ${text}`;
+
+    addMessage(key, { id, from: myNodeNum, to, text, time: Date.now(), mine: true, status: "sending", via: server });
+    pendingAcks.set(id, key);
+
+    writeToRadio({
+        payloadVariant: {
+            case: "packet",
+            value: {
+                to: server,
+                channel: 0,
+                wantAck: true,
+                id,
+                payloadVariant: {
+                    case: "decoded",
+                    value: {
+                        portnum: Portnums.PortNum.TEXT_MESSAGE_APP,
+                        payload: new TextEncoder().encode(command),
+                    },
+                },
+            },
+        },
+    })
+        .then(() => {
+            updateMessageStatus(key, id, "sent");
+            log(`[otterNet] me -> ${displayName(server)}: ${command}`);
+        })
+        .catch((err) => {
+            pendingAcks.delete(id);
+            updateMessageStatus(key, id, "failed", "not sent to radio");
+            log(`Error sending: ${err.name} - ${err.message}`);
+        });
+    return true;
+}
+
+function checkInbox(server, manual = false) {
+    if (!server || !ready) return;
+    lastInboxCheck.set(server, Date.now());
+    sendHiddenText(server, "/inbox", "[otterNet]");
+    if (manual) log(`[otterNet] Checking inbox on ${displayName(server)}...`);
+}
+
+const DM_LINE_RE = /^#dm (\d+) !([0-9a-f]{8}) (\d+) ([\s\S]*)$/;
+const DM_SAVED_RE = /^dm saved (\d+) !([0-9a-f]{8})$/;
+
+// Batch lines from a server that belong to the otterNet DM protocol rather than the
+// server chat. Returns true if handled (then it isn't shown in the server chat).
+function handleServerLine(server, body, time) {
+    let m = DM_LINE_RE.exec(body);
+    if (m) {
+        const from = parseInt(m[2], 16);
+        const key = `dm:${from}`;
+        const conv = getConversation(key);
+        if (conv.via === undefined) conv.via = server; // reply the way it came
+        const sent = Number(m[3]);
+        addMessage(key, {
+            id: `otterdm:${server}:${m[1]}`, // the same DM again (push, then /inbox) is a duplicate
+            from,
+            to: myNodeNum,
+            text: m[4],
+            time: sent ? sent * 1000 : time,
+            mine: false,
+            via: server,
+        });
+        log(`[otterNet] DM ${m[1]} from ${displayName(from)} via ${displayName(server)}: ${m[4]}`);
+        return true;
+    }
+    m = DM_SAVED_RE.exec(body);
+    if (m) {
+        const key = `dm:${parseInt(m[2], 16)}`;
+        const msg = conversations[key]?.messages.findLast(
+            (x) => x.mine && x.via === server && x.dmId === undefined && x.status !== "failed");
+        if (msg) {
+            msg.dmId = Number(m[1]);
+            pendingAcks.delete(msg.id);
+            updateMessageStatus(key, msg.id, "saved");
+        }
+        log(`[otterNet] ${displayName(server)} saved DM ${m[1]} for ${chatTitle(key)}`);
+        return true;
+    }
+    if (body === "#inbox empty") {
+        log(`[otterNet] No DMs waiting on ${displayName(server)}.`);
+        return true;
+    }
+    m = /^#more (\d+)$/.exec(body);
+    if (m) {
+        log(`[otterNet] ${m[1]} more DM(s) waiting on ${displayName(server)}, fetching...`);
+        setTimeout(() => checkInbox(server), 3000); // after our ack for this part has gone out
+        return true;
+    }
+    return false;
 }
 
 // ---------- Nodes ----------
@@ -1242,6 +1463,8 @@ function handleFromRadio(msg) {
                 if (openChatKey) $("chat-title").textContent = chatTitle(openChatKey);
                 startHeartbeat();
                 startPolling();
+                // Pick up otterNet DMs that arrived while we were away.
+                setTimeout(() => checkInbox(defaultServer()), 5000);
             }
             break;
 
@@ -1276,7 +1499,18 @@ function touchNode(pkt) {
 }
 
 function handleMeshPacket(pkt) {
-    if (pkt.payloadVariant.case !== "decoded") return; // encrypted for someone else
+    const decoded = pkt.payloadVariant.case === "decoded";
+    if (LOG_PACKETS) {
+        const to = pkt.to === BROADCAST_ADDR ? "everyone" : nodeId(pkt.to);
+        const what = decoded
+            ? Portnums.PortNum[pkt.payloadVariant.value.portnum] ?? `port ${pkt.payloadVariant.value.portnum}`
+            : pkt.payloadVariant.case || "empty";
+        log(`[Packet] ${nodeId(pkt.from)} -> ${to}, ch ${pkt.channel}, id ${pkt.id >>> 0}: ${what}`);
+    }
+    if (!decoded) {
+        if (LOG_PACKETS) log(`[Dropped] packet ${pkt.id >>> 0} reached the app still encrypted, so it can't be read`);
+        return;
+    }
     const data = pkt.payloadVariant.value;
     touchNode(pkt);
 
@@ -1288,7 +1522,10 @@ function handleMeshPacket(pkt) {
             if (pkt.to === BROADCAST_ADDR) key = `ch:${pkt.channel}`;
             else if (pkt.to === myNodeNum) key = `dm:${pkt.from}`;
             else if (mine) key = `dm:${pkt.to}`;
-            else break; // a DM between two other nodes
+            else {
+                if (LOG_PACKETS) log(`[Dropped] text DM between two other nodes`);
+                break;
+            }
             const time = pkt.rxTime ? pkt.rxTime * 1000 : Date.now();
             const batch = mine ? null : parseBatch(text);
             if (batch) {
@@ -1301,6 +1538,7 @@ function handleMeshPacket(pkt) {
                     log(`[Batch] ${displayName(pkt.from)} resent part ${batch.index}/${batch.total}, acked again`);
                     break;
                 }
+                if (key.startsWith("dm:") && isOtterNetServer(pkt.from) && handleServerLine(pkt.from, batch.body, time)) break;
             }
             addMessage(key, {
                 id: pkt.id,
@@ -1327,6 +1565,9 @@ function handleMeshPacket(pkt) {
             } else if (key.startsWith("dm:") && pkt.from === Number(key.slice(3))) {
                 pendingAcks.delete(data.requestId);
                 updateMessageStatus(key, data.requestId, "delivered");
+            } else if (conversations[key]?.messages.some((m) => m.id === data.requestId && m.via === pkt.from)) {
+                // An otterNet DM: the server's radio got it. Its "dm saved" reply follows.
+                updateMessageStatus(key, data.requestId, "server");
             } else {
                 // Our own radio heard another node rebroadcast it.
                 updateMessageStatus(key, data.requestId, "relayed");

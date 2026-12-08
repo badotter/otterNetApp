@@ -328,6 +328,18 @@ h1 .version {
     color: #000;
 }
 
+.chip[aria-pressed="true"] {
+    background-color: #03dac6;
+    color: #000;
+}
+
+/* "via otterNet" switch at the start of the composer, in DM chats */
+.via-chip {
+    flex: none;
+    padding: 6px 10px;
+    font-size: 0.85em;
+}
+
 .chip:disabled {
     border-color: #444;
     color: #666;
@@ -368,7 +380,13 @@ h1 .version {
     cursor: pointer;
 }
 
-.menu-item:hover,
+.menu-item:disabled {
+    color: #888;
+    cursor: default;
+    white-space: normal;
+}
+
+.menu-item:hover:not(:disabled),
 .menu-item:focus-visible {
     background-color: #2c2c2c;
     outline: none;
