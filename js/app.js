@@ -67,16 +67,6 @@ const BATCH_REPEAT_WINDOW_MS = 5 * 60 * 1000;
 // `action(serverNum)` instead of `text`, or be `disabled` (shown greyed out, as a note).
 const SERVER_MENUS = [
     {
-        label: "DM",
-        items: () => {
-            const named = namedNodes();
-            const list = named.map((num) => ({ label: metaFor(num).alias, action: (server) => startOtterDM(num, server) }));
-            if (!named.length) list.push({ label: "No named nodes yet. Give one a private name in the Nodes tab.", disabled: true });
-            list.push({ label: "Check inbox", action: (server) => checkInbox(server, true) });
-            return list;
-        },
-    },
-    {
         label: "System",
         items: [
             { label: "Ping", text: "/ping" },
@@ -90,6 +80,16 @@ const SERVER_MENUS = [
             { label: "Stats", text: "/stats" },
             { label: "Msgs", text: "/msgs" },
         ],
+    },
+    {
+        label: "DM",
+        items: () => {
+            const named = namedNodes();
+            const list = named.map((num) => ({ label: metaFor(num).alias, action: (server) => startOtterDM(num, server) }));
+            if (!named.length) list.push({ label: "No named nodes yet. Give one a private name in the Nodes tab.", disabled: true });
+            list.push({ label: "Check inbox", action: (server) => checkInbox(server, true) });
+            return list;
+        },
     },
 ];
 
