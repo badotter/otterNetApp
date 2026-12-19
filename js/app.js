@@ -29,8 +29,14 @@
 // and passes them on (now, or when the other person checks their inbox). DMs arriving that
 // way ("#dm <id> !<from> <unix time> <text>" batch lines from the server) land in the chat
 // with the person who wrote them. The app checks the inbox by itself on connecting.
+//
+// Private rooms (1.9.0): every key in the Keys tab is a room chat ("room:<key id>"). Posts
+// are encrypted here with AES-GCM under the room key and sent to the room's otterNet server
+// as "/post <key id> <payload>"; the server stores them without being able to read them.
+// Opening the room asks the server for new posts ("/fetch <key id> <last id>"). Protocol:
+// docs/protocol_spec.md, "Private Rooms".
 
-const APP_VERSION = "1.8.0";
+const APP_VERSION = "1.9.0";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -47,6 +53,10 @@ const MAX_TEXT_BYTES = 200; // Meshtastic text messages are limited to about 200
 const MAX_MESSAGES_PER_CHAT = 300;
 // "/dm !xxxxxxxx " takes 14 bytes; the server caps the text itself at 180.
 const DM_MAX_TEXT_BYTES = 180;
+// Private room posts: plaintext limit (keeps a full post inside one server reply part).
+const ROOM_MAX_TEXT_BYTES = 96;
+// Opening a room asks the server for new posts unless it did so this recently.
+const ROOM_REFETCH_MS = 15 * 1000;
 // Log every mesh packet the radio hands us, and why any is dropped (added in 1.7.1 to
 // debug replies that reached the radio but not the app). Set false once it's quiet.
 const LOG_PACKETS = true;
@@ -259,6 +269,7 @@ function channelName(index) {
 
 function chatTitle(key) {
     const [kind, id] = key.split(":");
+    if (kind === "room") return `🔒 ${roomKey(id)?.name || `Room ${id}`}`;
     return kind === "ch" ? `# ${channelName(Number(id))}` : displayName(Number(id));
 }
 
@@ -288,8 +299,10 @@ function chatKeys() {
     const dmKeys = [];
     for (const key of Object.keys(conversations)) {
         if (key.startsWith("ch:")) chKeys.add(key);
-        else dmKeys.push(key);
+        else if (!key.startsWith("room:")) dmKeys.push(key);
     }
+    // Every key is a room; a room whose key was deleted is hidden (its messages are kept).
+    for (const k of keys) dmKeys.push(`room:${k.id}`);
     const lastTime = (k) => conversations[k]?.messages.at(-1)?.time || 0;
     return [
         ...[...chKeys].sort((a, b) => Number(a.slice(3)) - Number(b.slice(3))),
@@ -302,19 +315,21 @@ function renderChatList() {
     chatListEl.replaceChildren(
         ...chatKeys().map((key) => {
             const isChannel = key.startsWith("ch:");
+            const isRoom = key.startsWith("room:");
             const num = Number(key.slice(3));
             const last = conversations[key]?.messages.at(-1);
             const unread = unreadCount(key);
             totalUnread += unread;
 
             const li = el("li", "row");
-            const avatar = el("div", isChannel ? "avatar channel" : "avatar", isChannel ? "#" : shortLabel(num));
+            const avatar = isRoom ? el("div", "avatar room", "🔒")
+                : el("div", isChannel ? "avatar channel" : "avatar", isChannel ? "#" : shortLabel(num));
             const main = el("div", "row-main");
             const title = el("div", "row-title", chatTitle(key));
-            if (!isChannel && metaFor(num).favorite) title.appendChild(el("span", "star", "★"));
-            let preview = "No messages yet";
+            if (!isChannel && !isRoom && metaFor(num).favorite) title.appendChild(el("span", "star", "★"));
+            let preview = isRoom ? "Private room, no posts yet" : "No messages yet";
             if (last) {
-                const who = last.mine ? "You" : isChannel ? displayName(last.from) : "";
+                const who = last.mine ? "You" : isChannel || isRoom ? displayName(last.from) : "";
                 preview = who ? `${who}: ${last.text}` : last.text;
             }
             main.append(title, el("div", "row-sub", preview));
@@ -348,6 +363,9 @@ function openChat(key, { push = true } = {}) {
     if (key.startsWith("dm:") && isOtterNetServer(num) && Date.now() - (lastInboxCheck.get(num) || 0) > INBOX_RECHECK_MS) {
         checkInbox(num);
     }
+    if (key.startsWith("room:") && Date.now() - (lastRoomFetch.get(key) || 0) > ROOM_REFETCH_MS) {
+        fetchRoom(key.slice(5));
+    }
 }
 
 function closeChat() {
@@ -363,6 +381,9 @@ function renderChatSubtitle() {
     let sub;
     if (kind === "ch") {
         sub = id === "0" ? "Primary channel, everyone on the mesh" : `Channel ${id}`;
+    } else if (kind === "room") {
+        const server = roomServer(id);
+        sub = `Private room · key ${id} · ${server ? `on ${displayName(server)}` : "no otterNet server heard yet"}`;
     } else {
         const num = Number(id);
         const n = nodes.get(num);
@@ -475,7 +496,7 @@ function statusText(m) {
 function messageEl(key, m) {
     const div = el("div", m.mine ? "msg mine" : "msg");
     div.dataset.id = String(m.id);
-    if (!m.mine && key.startsWith("ch:")) div.appendChild(el("div", "msg-from", displayName(m.from)));
+    if (!m.mine && (key.startsWith("ch:") || key.startsWith("room:"))) div.appendChild(el("div", "msg-from", displayName(m.from)));
     div.appendChild(document.createTextNode(m.text));
     const metaText = m.batch ? `${m.batch.index}/${m.batch.total} · ${clockTime(m.time)}` : clockTime(m.time);
     const meta = el("div", m.status === "failed" ? "msg-meta failed" : "msg-meta", metaText);
@@ -527,10 +548,11 @@ function updateMessageStatus(key, id, status, error) {
 function updateComposer() {
     renderViaButton();
     const via = viaServerFor(openChatKey);
-    const limit = via ? DM_MAX_TEXT_BYTES : MAX_TEXT_BYTES;
+    const isRoom = !!openChatKey?.startsWith("room:");
+    const limit = isRoom ? ROOM_MAX_TEXT_BYTES : via ? DM_MAX_TEXT_BYTES : MAX_TEXT_BYTES;
     commandInput.disabled = !ready;
     commandInput.placeholder = ready
-        ? `Message ${openChatKey ? chatTitle(openChatKey) : ""}${via ? " via otterNet" : ""}`
+        ? `Message ${openChatKey ? chatTitle(openChatKey) : ""}${via ? " via otterNet" : ""}${isRoom ? " (encrypted)" : ""}`
         : "Connect to send messages";
     const bytes = new TextEncoder().encode(commandInput.value).length;
     byteCountEl.textContent = bytes ? `${bytes} / ${limit} bytes` : "";
@@ -543,7 +565,8 @@ function updateComposer() {
 function sendText() {
     const text = commandInput.value.trim();
     if (!openChatKey || !text) return;
-    const sent = viaServerFor(openChatKey) ? sendViaServer(openChatKey, text) : sendMessage(openChatKey, text);
+    const sent = openChatKey.startsWith("room:") ? sendRoomPost(openChatKey.slice(5), text)
+        : viaServerFor(openChatKey) ? sendViaServer(openChatKey, text) : sendMessage(openChatKey, text);
     if (!sent) return;
     commandInput.value = "";
     updateComposer();
@@ -759,6 +782,7 @@ const DM_SAVED_RE = /^dm saved (\d+) !([0-9a-f]{8})$/;
 // Batch lines from a server that belong to the otterNet DM protocol rather than the
 // server chat. Returns true if handled (then it isn't shown in the server chat).
 function handleServerLine(server, body, time) {
+    if (handleRoomLine(server, body, time)) return true;
     let m = DM_LINE_RE.exec(body);
     if (m) {
         const from = parseInt(m[2], 16);
@@ -802,6 +826,202 @@ function handleServerLine(server, body, time) {
         return true;
     }
     return false;
+}
+
+
+// ---------- Private rooms (shared-key posts, stored blind on a server) ----------
+
+const lastRoomFetch = new Map(); // "room:<id>" -> ms
+const roomCryptoKeys = new Map(); // key id -> CryptoKey
+
+function roomKey(id) {
+    return keys.find((k) => k.id === id) || null;
+}
+
+// The server a room's posts live on: the one chosen for it, else the default server.
+function roomServer(id) {
+    return conversations[`room:${id}`]?.via || defaultServer();
+}
+
+async function roomCryptoKey(id) {
+    if (roomCryptoKeys.has(id)) return roomCryptoKeys.get(id);
+    const k = roomKey(id);
+    if (!k) throw new Error(`no key ${id}`);
+    const ck = await crypto.subtle.importKey("raw", b64ToBytes(k.key), "AES-GCM", false, ["encrypt", "decrypt"]);
+    roomCryptoKeys.set(id, ck);
+    return ck;
+}
+
+// Additional authenticated data: the 4 key-ID bytes, then the sender's node number (big-endian).
+// A post only decrypts under the sender the server reports for it.
+function roomAad(id, sender) {
+    const aad = new Uint8Array(8);
+    for (let i = 0; i < 4; i++) aad[i] = parseInt(id.slice(i * 2, i * 2 + 2), 16);
+    new DataView(aad.buffer).setUint32(4, sender >>> 0);
+    return aad;
+}
+
+async function encryptRoomPost(id, text) {
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: nonce, additionalData: roomAad(id, myNodeNum), tagLength: 128 },
+        await roomCryptoKey(id), new TextEncoder().encode(text)));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(nonce);
+    out.set(ct, 12);
+    return b64url(out);
+}
+
+async function decryptRoomPost(id, sender, payload) {
+    const bytes = b64ToBytes(payload);
+    const pt = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: bytes.slice(0, 12), additionalData: roomAad(id, sender), tagLength: 128 },
+        await roomCryptoKey(id), bytes.slice(12));
+    return new TextDecoder().decode(pt);
+}
+
+// Encrypt `text` and post it to room `id`. Shown in the room at once; "#posted" marks it saved.
+function sendRoomPost(id, text) {
+    if (!toRadio || !ready) {
+        log("Error: Cannot send. Not connected.");
+        return false;
+    }
+    if (new TextEncoder().encode(text).length > ROOM_MAX_TEXT_BYTES) {
+        log(`Error: Room posts are limited to ${ROOM_MAX_TEXT_BYTES} bytes.`);
+        return false;
+    }
+    const server = roomServer(id);
+    if (!server) {
+        log("Error: No otterNet server known to post to.");
+        return false;
+    }
+    const key = `room:${id}`;
+    const msgId = crypto.getRandomValues(new Uint32Array(1))[0];
+    addMessage(key, { id: msgId, from: myNodeNum, to: server, text, time: Date.now(), mine: true, status: "sending", via: server });
+    pendingAcks.set(msgId, key);
+
+    encryptRoomPost(id, text)
+        .then((payload) => writeToRadio({
+            payloadVariant: {
+                case: "packet",
+                value: {
+                    to: server,
+                    channel: 0,
+                    wantAck: true,
+                    id: msgId,
+                    payloadVariant: {
+                        case: "decoded",
+                        value: {
+                            portnum: Portnums.PortNum.TEXT_MESSAGE_APP,
+                            payload: new TextEncoder().encode(`/post ${id} ${payload}`),
+                        },
+                    },
+                },
+            },
+        }))
+        .then(() => {
+            updateMessageStatus(key, msgId, "sent");
+            log(`[Room] me -> ${chatTitle(key)} on ${displayName(server)}: ${text}`);
+        })
+        .catch((err) => {
+            pendingAcks.delete(msgId);
+            updateMessageStatus(key, msgId, "failed", "not sent");
+            log(`[Room] Could not post to ${chatTitle(key)}: ${err.message}`);
+        });
+    return true;
+}
+
+// Ask the room's server for posts newer than the last one we have from it.
+function fetchRoom(id) {
+    const server = roomServer(id);
+    if (!server || !ready) return;
+    const key = `room:${id}`;
+    lastRoomFetch.set(key, Date.now());
+    const after = conversations[key]?.lastIds?.[server];
+    sendHiddenText(server, after ? `/fetch ${id} ${after}` : `/fetch ${id}`, "[Room]");
+}
+
+const ROOM_POSTED_RE = /^#posted ([0-9a-f]{8}) (\d+)$/;
+const ROOM_GAP_RE = /^#gap ([0-9a-f]{8}) (\d+)$/;
+const ROOM_EMPTY_RE = /^#empty ([0-9a-f]{8})$/;
+
+// Room lines from a server ("#room", "#posted", "#gap", "#empty"). Returns true if handled.
+function handleRoomLine(server, body, time) {
+    let m = ROOM_POSTED_RE.exec(body);
+    if (m) {
+        const key = `room:${m[1]}`;
+        const msg = conversations[key]?.messages.findLast(
+            (x) => x.mine && x.via === server && x.postId === undefined && x.status !== "failed");
+        if (msg) {
+            msg.postId = Number(m[2]);
+            pendingAcks.delete(msg.id);
+            updateMessageStatus(key, msg.id, "saved");
+        }
+        log(`[Room] ${displayName(server)} saved post ${m[2]} in ${chatTitle(key)}`);
+        return true;
+    }
+    m = ROOM_EMPTY_RE.exec(body);
+    if (m) {
+        log(`[Room] No new posts in ${chatTitle(`room:${m[1]}`)} on ${displayName(server)}.`);
+        return true;
+    }
+    m = ROOM_GAP_RE.exec(body);
+    if (m) {
+        const key = `room:${m[1]}`;
+        addMessage(key, {
+            id: `roomgap:${server}:${m[1]}:${time}`,
+            from: server,
+            to: myNodeNum,
+            text: `⋯ ${m[2]} older post(s) not loaded`,
+            time,
+            mine: false,
+        });
+        return true;
+    }
+    if (!body.startsWith("#room ")) return false;
+
+    const tok = body.split(" ");
+    const id = tok[1];
+    if (!/^[0-9a-f]{8}$/.test(id) || (tok.length - 2) % 4 !== 0) {
+        log(`[Room] Bad #room line from ${displayName(server)}: ${body.slice(0, 60)}`);
+        return true;
+    }
+    if (!roomKey(id)) {
+        log(`[Room] ${displayName(server)} sent posts for key ${id}, which we don't have.`);
+        return true;
+    }
+    const key = `room:${id}`;
+    const posts = [];
+    for (let i = 2; i < tok.length; i += 4) {
+        posts.push({ postId: Number(tok[i]), from: parseInt(tok[i + 1], 16), sent: Number(tok[i + 2]), payload: tok[i + 3] });
+    }
+    // Decrypt them all, then add them in order.
+    Promise.all(posts.map((p) => decryptRoomPost(id, p.from, p.payload).then(
+        (text) => ({ ...p, text }),
+        () => ({ ...p, text: "🔒 (can't decrypt this post)" }))))
+        .then((done) => {
+            const conv = getConversation(key);
+            conv.lastIds = conv.lastIds || {};
+            for (const p of done) {
+                conv.lastIds[server] = Math.max(conv.lastIds[server] || 0, p.postId);
+                // Our own post comes back too: it's already shown (matched by its id from "#posted").
+                if (conv.messages.some((x) => x.mine && x.via === server && x.postId === p.postId)) continue;
+                addMessage(key, {
+                    id: `room:${server}:${p.postId}`,
+                    from: p.from,
+                    to: server,
+                    text: p.text,
+                    time: p.sent ? p.sent * 1000 : time,
+                    mine: p.from === myNodeNum,
+                    status: p.from === myNodeNum ? "saved" : undefined,
+                    via: server,
+                    postId: p.postId,
+                });
+            }
+            saveConversations();
+            log(`[Room] ${done.length} post(s) in ${chatTitle(key)} from ${displayName(server)}`);
+        });
+    return true;
 }
 
 // ---------- Nodes ----------
@@ -1032,7 +1252,11 @@ function cacheNodeName(n) {
 
 const KEY_URI_PREFIX = "otternet:key?";
 const keys = store.get("keys", []); // [{ id, name, key (base64), created (ms) }]
-const saveKeys = () => store.set("keys", keys);
+// Keys are also rooms, so the chat list changes with them.
+const saveKeys = () => {
+    store.set("keys", keys);
+    renderChatList();
+};
 let openKeyId = null;
 let keyFormMode = "new"; // "new" makes a random key, "paste" takes one from the text box
 
@@ -1189,11 +1413,13 @@ function buildKeyDetails(k) {
     img.type = "button";
     const copy = el("button", "btn", "Copy key");
     copy.type = "button";
+    const room = el("button", "btn", "Open room");
+    room.type = "button";
     const del = el("button", "btn danger", "Delete");
     del.type = "button";
     const close = el("button", "btn", "Close");
     close.type = "button";
-    buttons.append(save, img, copy, del, close);
+    buttons.append(save, room, img, copy, del, close);
     form.append(nameLabel, buttons);
 
     form.addEventListener("submit", (e) => {
@@ -1206,6 +1432,7 @@ function buildKeyDetails(k) {
         setKeyStatus(`Renamed to "${name}".`);
     });
     img.addEventListener("click", () => saveQrImage(k, canvas));
+    room.addEventListener("click", () => openChat(`room:${k.id}`));
     copy.addEventListener("click", async () => {
         try {
             await navigator.clipboard.writeText(k.key);

@@ -460,6 +460,11 @@ h1 .version {
     color: #888;
 }
 
+.avatar.room {
+    background-color: #f0b429;
+    font-size: 1.1em;
+}
+
 .avatar.key {
     background-color: #f0b429;
     font-size: 1.2em;
