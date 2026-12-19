@@ -36,8 +36,10 @@
 // Opening the room asks the server for new posts ("/fetch <key id> <last id>"), and while it
 // stays open the app asks again every ROOM_POLL_MS (1.9.1), never while the server is still
 // sending us a multi-part reply. Protocol: docs/protocol_spec.md, "Private Rooms".
+// 1.9.2: a Refresh button (↻) next to the room name checks at once, and the subtitle
+// shows when the room last checked, so you can see the polling working.
 
-const APP_VERSION = "1.9.1";
+const APP_VERSION = "1.9.2";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -390,7 +392,9 @@ function renderChatSubtitle() {
         sub = id === "0" ? "Primary channel, everyone on the mesh" : `Channel ${id}`;
     } else if (kind === "room") {
         const server = roomServer(id);
-        sub = `Private room · key ${id} · ${server ? `on ${displayName(server)}` : "no otterNet server heard yet"}`;
+        const last = lastRoomFetch.get(openChatKey);
+        const checked = last ? ` · checked ${Math.max(0, Math.round((Date.now() - last) / 1000))}s ago` : "";
+        sub = `Private room · ${server ? `on ${displayName(server)}` : "no otterNet server heard yet"}${checked}`;
     } else {
         const num = Number(id);
         const n = nodes.get(num);
@@ -400,6 +404,8 @@ function renderChatSubtitle() {
         sub = parts.join(" · ");
     }
     $("chat-subtitle").textContent = sub;
+    roomRefreshBtn.hidden = kind !== "room";
+    roomRefreshBtn.disabled = !ready;
     renderCommandBar();
 }
 
@@ -957,7 +963,9 @@ const ROOM_EMPTY_RE = /^#empty ([0-9a-f]{8})$/;
 // Keep the open room up to date: poll it while it's on screen and we're connected.
 setInterval(() => {
     const key = openChatKey;
-    if (!key?.startsWith("room:") || !ready || document.hidden) return;
+    if (!key?.startsWith("room:")) return;
+    renderChatSubtitle(); // keeps "checked Ns ago" current
+    if (!ready || document.hidden) return;
     if (currentTab !== "chats" || chatView.hidden) return;
     const id = key.slice(5);
     const server = roomServer(id);
@@ -967,6 +975,25 @@ setInterval(() => {
     if (now < (serverBusyUntil.get(server) || 0)) return;
     fetchRoom(id);
 }, 2000);
+
+// Refresh button (↻) next to the room name: check for new posts now.
+const roomRefreshBtn = $("room-refresh");
+roomRefreshBtn.addEventListener("click", () => {
+    const key = openChatKey;
+    if (!key?.startsWith("room:") || !ready) return;
+    const id = key.slice(5);
+    const server = roomServer(id);
+    if (!server) {
+        log("[Room] No otterNet server known to ask.");
+        return;
+    }
+    if (Date.now() < (serverBusyUntil.get(server) || 0)) {
+        log(`[Room] ${displayName(server)} is still sending a reply; refresh again in a moment.`);
+        return;
+    }
+    fetchRoom(id);
+    renderChatSubtitle();
+});
 
 // Room lines from a server ("#room", "#posted", "#gap", "#empty"). Returns true if handled.
 function handleRoomLine(server, body, time) {
