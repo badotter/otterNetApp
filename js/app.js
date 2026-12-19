@@ -33,10 +33,11 @@
 // Private rooms (1.9.0): every key in the Keys tab is a room chat ("room:<key id>"). Posts
 // are encrypted here with AES-GCM under the room key and sent to the room's otterNet server
 // as "/post <key id> <payload>"; the server stores them without being able to read them.
-// Opening the room asks the server for new posts ("/fetch <key id> <last id>"). Protocol:
-// docs/protocol_spec.md, "Private Rooms".
+// Opening the room asks the server for new posts ("/fetch <key id> <last id>"), and while it
+// stays open the app asks again every ROOM_POLL_MS (1.9.1), never while the server is still
+// sending us a multi-part reply. Protocol: docs/protocol_spec.md, "Private Rooms".
 
-const APP_VERSION = "1.9.0";
+const APP_VERSION = "1.9.1";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -57,6 +58,12 @@ const DM_MAX_TEXT_BYTES = 180;
 const ROOM_MAX_TEXT_BYTES = 96;
 // Opening a room asks the server for new posts unless it did so this recently.
 const ROOM_REFETCH_MS = 15 * 1000;
+// While a room is open (and the page is showing), ask for new posts this often. Each check
+// is one small DM to the server and one reply, so keep it modest on a busy mesh.
+const ROOM_POLL_MS = 20 * 1000;
+// A server that is mid-way through a multi-part reply to us must not get a new command:
+// the Pico would drop the rest of that reply. Wait this long for the next part at most.
+const SERVER_BATCH_WAIT_MS = 60 * 1000;
 // Log every mesh packet the radio hands us, and why any is dropped (added in 1.7.1 to
 // debug replies that reached the radio but not the app). Set false once it's quiet.
 const LOG_PACKETS = true;
@@ -832,6 +839,7 @@ function handleServerLine(server, body, time) {
 // ---------- Private rooms (shared-key posts, stored blind on a server) ----------
 
 const lastRoomFetch = new Map(); // "room:<id>" -> ms
+const serverBusyUntil = new Map(); // server num -> ms; don't send it room polls before then
 const roomCryptoKeys = new Map(); // key id -> CryptoKey
 
 function roomKey(id) {
@@ -937,6 +945,7 @@ function fetchRoom(id) {
     if (!server || !ready) return;
     const key = `room:${id}`;
     lastRoomFetch.set(key, Date.now());
+    serverBusyUntil.set(server, Date.now() + SERVER_BATCH_WAIT_MS); // until its reply starts
     const after = conversations[key]?.lastIds?.[server];
     sendHiddenText(server, after ? `/fetch ${id} ${after}` : `/fetch ${id}`, "[Room]");
 }
@@ -944,6 +953,20 @@ function fetchRoom(id) {
 const ROOM_POSTED_RE = /^#posted ([0-9a-f]{8}) (\d+)$/;
 const ROOM_GAP_RE = /^#gap ([0-9a-f]{8}) (\d+)$/;
 const ROOM_EMPTY_RE = /^#empty ([0-9a-f]{8})$/;
+
+// Keep the open room up to date: poll it while it's on screen and we're connected.
+setInterval(() => {
+    const key = openChatKey;
+    if (!key?.startsWith("room:") || !ready || document.hidden) return;
+    if (currentTab !== "chats" || chatView.hidden) return;
+    const id = key.slice(5);
+    const server = roomServer(id);
+    if (!server) return;
+    const now = Date.now();
+    if (now - (lastRoomFetch.get(key) || 0) < ROOM_POLL_MS) return;
+    if (now < (serverBusyUntil.get(server) || 0)) return;
+    fetchRoom(id);
+}, 2000);
 
 // Room lines from a server ("#room", "#posted", "#gap", "#empty"). Returns true if handled.
 function handleRoomLine(server, body, time) {
@@ -958,6 +981,8 @@ function handleRoomLine(server, body, time) {
             updateMessageStatus(key, msg.id, "saved");
         }
         log(`[Room] ${displayName(server)} saved post ${m[2]} in ${chatTitle(key)}`);
+        // Check for others' posts a few seconds from now (after our ack for this reply).
+        lastRoomFetch.set(key, Date.now() - ROOM_POLL_MS + 3000);
         return true;
     }
     m = ROOM_EMPTY_RE.exec(body);
@@ -1758,6 +1783,8 @@ function handleMeshPacket(pkt) {
             if (batch) {
                 // Always ack, even a repeat: a repeat means our earlier ack was lost.
                 sendBatchAck(pkt.from, batch.index, batch.total);
+                // Mid-batch: hold room polls until the last part is in.
+                serverBusyUntil.set(pkt.from, batch.index < batch.total ? Date.now() + SERVER_BATCH_WAIT_MS : 0);
                 const repeat = getConversation(key).messages.some((m) =>
                     m.from === pkt.from && m.batch?.index === batch.index && m.batch?.total === batch.total &&
                     m.text === batch.body && Math.abs(m.time - time) < BATCH_REPEAT_WINDOW_MS);
