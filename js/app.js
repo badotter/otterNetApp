@@ -38,8 +38,11 @@
 // sending us a multi-part reply. Protocol: docs/protocol_spec.md, "Private Rooms".
 // 1.9.2: a Refresh button (↻) next to the room name checks at once, and the subtitle
 // shows when the room last checked, so you can see the polling working.
+// 1.9.3: each room has a server picker under its name. A room with no server chosen uses the
+// first one that answers it (and then stays with it); before that it uses the default server,
+// which now prefers the otterNet server that most recently replied to us.
 
-const APP_VERSION = "1.9.2";
+const APP_VERSION = "1.9.3";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -394,7 +397,7 @@ function renderChatSubtitle() {
         const server = roomServer(id);
         const last = lastRoomFetch.get(openChatKey);
         const checked = last ? ` · checked ${Math.max(0, Math.round((Date.now() - last) / 1000))}s ago` : "";
-        sub = `Private room · ${server ? `on ${displayName(server)}` : "no otterNet server heard yet"}${checked}`;
+        sub = `Private room${server ? "" : " · no otterNet server known yet"}${checked}`;
     } else {
         const num = Number(id);
         const n = nodes.get(num);
@@ -405,6 +408,7 @@ function renderChatSubtitle() {
     }
     $("chat-subtitle").textContent = sub;
     roomRefreshBtn.hidden = kind !== "room";
+    renderRoomServerPicker(kind === "room" ? id : null);
     roomRefreshBtn.disabled = !ready;
     renderCommandBar();
 }
@@ -680,8 +684,16 @@ function sendHiddenText(to, text, tag) {
 const lastInboxCheck = new Map(); // server num -> ms
 const INBOX_RECHECK_MS = 60 * 1000; // opening the server chat checks again after this long
 
-// The server to send through when a chat has none chosen: the otterNet server heard most recently.
+// otterNet servers that have sent us a reply this session: server num -> ms. A server that
+// answers is on; one we only heard of may have been switched off since.
+const lastServerReply = new Map();
+
+// The server to send through when a chat has none chosen: the otterNet server that replied
+// to us most recently, else the one heard most recently.
 function defaultServer() {
+    if (lastServerReply.size) {
+        return [...lastServerReply.entries()].sort((a, b) => b[1] - a[1])[0][0];
+    }
     const servers = [...nodes.values()].filter((n) => n.num !== myNodeNum && isOtterNetServer(n.num));
     servers.sort((a, b) => (b.lastHeard || 0) - (a.lastHeard || 0));
     if (servers.length) return servers[0].num;
@@ -976,6 +988,71 @@ setInterval(() => {
     fetchRoom(id);
 }, 2000);
 
+// ---------- Room server picker ----------
+
+const roomServerRow = $("room-server-row");
+const roomServerSelect = $("room-server");
+let roomServerPickerFor = null; // room id the picker is showing
+
+// A room with no server chosen keeps the first server that answers it.
+function pinRoomServer(id, server) {
+    const conv = getConversation(`room:${id}`);
+    if (conv.via) return;
+    conv.via = server;
+    saveConversations();
+    log(`[Room] ${chatTitle(`room:${id}`)} now uses ${displayName(server)}.`);
+    if (openChatKey === `room:${id}`) renderChatSubtitle();
+}
+
+// Every otterNet server we know of, the room's current one included.
+function knownServers(current) {
+    const nums = new Set();
+    for (const n of nodes.values()) if (n.num !== myNodeNum && isOtterNetServer(n.num)) nums.add(n.num);
+    for (const num of Object.keys(cachedNodes).map(Number)) if (num !== myNodeNum && isOtterNetServer(num)) nums.add(num);
+    if (current) nums.add(current);
+    return [...nums];
+}
+
+function renderRoomServerPicker(id) {
+    roomServerRow.hidden = id === null;
+    if (id === null) {
+        roomServerPickerFor = null;
+        return;
+    }
+    if (roomServerSelect === document.activeElement && roomServerPickerFor === id) return; // don't redraw while open
+    roomServerPickerFor = id;
+    const current = roomServer(id);
+    const servers = knownServers(current);
+    if (!servers.length) {
+        roomServerSelect.replaceChildren(el("option", "", "none heard yet"));
+        roomServerSelect.disabled = true;
+        return;
+    }
+    roomServerSelect.disabled = false;
+    roomServerSelect.replaceChildren(...servers.map((num) => {
+        const replied = lastServerReply.has(num);
+        const heard = nodes.get(num)?.lastHeard;
+        const opt = el("option", "", `${displayName(num)} · ${replied ? "answering" : `heard ${timeAgo(heard)}`}`);
+        opt.value = String(num);
+        opt.selected = num === current;
+        return opt;
+    }));
+}
+
+roomServerSelect.addEventListener("change", () => {
+    if (!roomServerPickerFor) return;
+    const id = roomServerPickerFor;
+    const server = Number(roomServerSelect.value);
+    const conv = getConversation(`room:${id}`);
+    if (conv.via === server) return;
+    conv.via = server;
+    saveConversations();
+    log(`[Room] ${chatTitle(`room:${id}`)} switched to ${displayName(server)}.`);
+    roomServerSelect.blur();
+    renderChatSubtitle();
+    if (ready && Date.now() >= (serverBusyUntil.get(server) || 0)) fetchRoom(id);
+});
+
 // Refresh button (↻) next to the room name: check for new posts now.
 const roomRefreshBtn = $("room-refresh");
 roomRefreshBtn.addEventListener("click", () => {
@@ -1007,6 +1084,7 @@ function handleRoomLine(server, body, time) {
             pendingAcks.delete(msg.id);
             updateMessageStatus(key, msg.id, "saved");
         }
+        pinRoomServer(m[1], server);
         log(`[Room] ${displayName(server)} saved post ${m[2]} in ${chatTitle(key)}`);
         // Check for others' posts a few seconds from now (after our ack for this reply).
         lastRoomFetch.set(key, Date.now() - ROOM_POLL_MS + 3000);
@@ -1014,6 +1092,7 @@ function handleRoomLine(server, body, time) {
     }
     m = ROOM_EMPTY_RE.exec(body);
     if (m) {
+        pinRoomServer(m[1], server);
         log(`[Room] No new posts in ${chatTitle(`room:${m[1]}`)} on ${displayName(server)}.`);
         return true;
     }
@@ -1043,6 +1122,7 @@ function handleRoomLine(server, body, time) {
         return true;
     }
     const key = `room:${id}`;
+    pinRoomServer(id, server);
     const posts = [];
     for (let i = 2; i < tok.length; i += 4) {
         posts.push({ postId: Number(tok[i]), from: parseInt(tok[i + 1], 16), sent: Number(tok[i + 2]), payload: tok[i + 3] });
@@ -1812,6 +1892,7 @@ function handleMeshPacket(pkt) {
                 sendBatchAck(pkt.from, batch.index, batch.total);
                 // Mid-batch: hold room polls until the last part is in.
                 serverBusyUntil.set(pkt.from, batch.index < batch.total ? Date.now() + SERVER_BATCH_WAIT_MS : 0);
+                if (isOtterNetServer(pkt.from)) lastServerReply.set(pkt.from, Date.now());
                 const repeat = getConversation(key).messages.some((m) =>
                     m.from === pkt.from && m.batch?.index === batch.index && m.batch?.total === batch.total &&
                     m.text === batch.body && Math.abs(m.time - time) < BATCH_REPEAT_WINDOW_MS);

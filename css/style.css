@@ -243,6 +243,21 @@ h1 .version {
     min-width: 0;
 }
 
+.room-server-row {
+    display: block;
+    margin-top: 2px;
+}
+
+#room-server {
+    max-width: 100%;
+    font-size: 1em;
+    background: #1e1e1e;
+    color: #e0e0e0;
+    border: 1px solid #444;
+    border-radius: 6px;
+    padding: 1px 4px;
+}
+
 #chat-title {
     font-weight: bold;
 }
