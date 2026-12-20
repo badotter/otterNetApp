@@ -41,8 +41,18 @@
 // 1.9.3: each room has a server picker under its name. A room with no server chosen uses the
 // first one that answers it (and then stays with it); before that it uses the default server,
 // which now prefers the otterNet server that most recently replied to us.
+// 1.9.6: polling is gentler on the mesh. The wait is counted from the server's reply, not from
+// our request (a reply plus its ack takes 10-15 s, so the old way asked again almost at once),
+// and each "#empty" doubles it, from ROOM_POLL_MS up to ROOM_POLL_MAX_MS. New posts, our own
+// post, opening the room or the Refresh button set it back to ROOM_POLL_MS.
+// 1.9.7: no more polling. The server (Pico 1.2.8+) pushes each new post to the room's members
+// as a one-part "#room" reply. The app fetches only to catch up: every room once after
+// connecting (which also keeps us a member on the server), when you open a room or tap
+// Refresh, when a post arrives with ids missing before it, and as a safety check every
+// ROOM_SAFETY_POLL_MS while a room is open. Fetches wait in roomCatchUp until the server is
+// free (never mid-reply), so one server gets one at a time.
 
-const APP_VERSION = "1.9.5";
+const APP_VERSION = "1.9.7";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -63,9 +73,11 @@ const DM_MAX_TEXT_BYTES = 180;
 const ROOM_MAX_TEXT_BYTES = 96;
 // Opening a room asks the server for new posts unless it did so this recently.
 const ROOM_REFETCH_MS = 15 * 1000;
-// While a room is open (and the page is showing), ask for new posts this often. Each check
-// is one small DM to the server and one reply, so keep it modest on a busy mesh.
-const ROOM_POLL_MS = 20 * 1000;
+// New posts are pushed by the server; while a room is open (and the page is showing) the app
+// still checks this often, in case a push was lost.
+const ROOM_SAFETY_POLL_MS = 15 * 60 * 1000;
+// After connecting, wait this long (for the inbox check) before catching up on rooms.
+const ROOM_CATCHUP_DELAY_MS = 20 * 1000;
 // A server that is mid-way through a multi-part reply to us must not get a new command:
 // the Pico would drop the rest of that reply. Wait this long for the next part at most.
 const SERVER_BATCH_WAIT_MS = 60 * 1000;
@@ -376,7 +388,7 @@ function openChat(key, { push = true } = {}) {
         checkInbox(num);
     }
     if (key.startsWith("room:") && Date.now() - (lastRoomFetch.get(key) || 0) > ROOM_REFETCH_MS) {
-        fetchRoom(key.slice(5));
+        queueRoomFetch(key.slice(5), 0);
     }
 }
 
@@ -797,6 +809,7 @@ function sendViaServer(key, text) {
 function checkInbox(server, manual = false) {
     if (!server || !ready) return;
     lastInboxCheck.set(server, Date.now());
+    serverBusyUntil.set(server, Date.now() + SERVER_BATCH_WAIT_MS); // no room fetch on top of it
     sendHiddenText(server, "/inbox", "[otterNet]");
     if (manual) log(`[otterNet] Checking inbox on ${displayName(server)}...`);
 }
@@ -880,7 +893,9 @@ function handleServerLine(server, body, time) {
 
 // ---------- Private rooms (shared-key posts, stored blind on a server) ----------
 
-const lastRoomFetch = new Map(); // "room:<id>" -> ms
+const lastRoomFetch = new Map(); // "room:<id>" -> ms of our last request, then of its reply
+const roomCatchUp = []; // fetches waiting for their server to be free: { id, due }
+const roomGapSeenAt = new Map(); // "room:<id>" -> ms the server last said "#gap" (don't refetch for it)
 const serverBusyUntil = new Map(); // server num -> ms; don't send it room polls before then
 const serverDbErrorUntil = new Map(); // server num -> ms; its database was broken, so no polls
 const roomCryptoKeys = new Map(); // key id -> CryptoKey
@@ -987,6 +1002,7 @@ function fetchRoom(id) {
     const server = roomServer(id);
     if (!server || !ready) return;
     const key = `room:${id}`;
+    for (let i = roomCatchUp.length - 1; i >= 0; i--) if (roomCatchUp[i].id === id) roomCatchUp.splice(i, 1);
     lastRoomFetch.set(key, Date.now());
     serverBusyUntil.set(server, Date.now() + SERVER_BATCH_WAIT_MS); // until its reply starts
     const after = conversations[key]?.lastIds?.[server];
@@ -997,21 +1013,35 @@ const ROOM_POSTED_RE = /^#posted ([0-9a-f]{8}) (\d+)$/;
 const ROOM_GAP_RE = /^#gap ([0-9a-f]{8}) (\d+)$/;
 const ROOM_EMPTY_RE = /^#empty ([0-9a-f]{8})$/;
 
-// Keep the open room up to date: poll it while it's on screen and we're connected.
+// Fetch a room's new posts in `delayMs`, once its server is free (see the timer below).
+function queueRoomFetch(id, delayMs) {
+    const due = Date.now() + delayMs;
+    const queued = roomCatchUp.find((e) => e.id === id);
+    if (queued) queued.due = Math.min(queued.due, due);
+    else roomCatchUp.push({ id, due });
+}
+
+// May we send this room's server a fetch now? Not mid-reply, not while its database is down.
+function roomCanAsk(id, now) {
+    const server = roomServer(id);
+    return !!server && !!roomKey(id) &&
+        now >= (serverBusyUntil.get(server) || 0) && now >= (serverDbErrorUntil.get(server) || 0);
+}
+
+// Every 2 s: send the next due catch-up fetch, else the open room's safety check.
 setInterval(() => {
     const key = openChatKey;
-    if (!key?.startsWith("room:")) return;
-    renderChatSubtitle(); // keeps "checked Ns ago" current
-    if (!ready || document.hidden) return;
-    if (currentTab !== "chats" || chatView.hidden) return;
-    const id = key.slice(5);
-    const server = roomServer(id);
-    if (!server) return;
+    if (key?.startsWith("room:")) renderChatSubtitle(); // keeps "checked Ns ago" current
+    if (!ready) return;
     const now = Date.now();
-    if (now - (lastRoomFetch.get(key) || 0) < ROOM_POLL_MS) return;
-    if (now < (serverBusyUntil.get(server) || 0)) return;
-    if (now < (serverDbErrorUntil.get(server) || 0)) return;
-    fetchRoom(id);
+    const next = roomCatchUp.findIndex((e) => now >= e.due && roomCanAsk(e.id, now));
+    if (next >= 0) {
+        fetchRoom(roomCatchUp[next].id); // also takes it off the queue
+        return;
+    }
+    if (!key?.startsWith("room:") || document.hidden || currentTab !== "chats" || chatView.hidden) return;
+    const id = key.slice(5);
+    if (now - (lastRoomFetch.get(key) || 0) >= ROOM_SAFETY_POLL_MS && roomCanAsk(id, now)) fetchRoom(id);
 }, 2000);
 
 // ---------- Room server picker ----------
@@ -1091,7 +1121,8 @@ roomRefreshBtn.addEventListener("click", () => {
         return;
     }
     if (Date.now() < (serverBusyUntil.get(server) || 0)) {
-        log(`[Room] ${displayName(server)} is still sending a reply; refresh again in a moment.`);
+        log(`[Room] ${displayName(server)} is busy sending a reply; will check as soon as it's done.`);
+        queueRoomFetch(id, 0);
         return;
     }
     fetchRoom(id);
@@ -1120,20 +1151,23 @@ function handleRoomLine(server, body, time) {
             conv.lastIds[server] = postId;
             saveConversations();
         } else {
-            // Others posted in between: check for them a few seconds from now (after our ack).
-            lastRoomFetch.set(key, Date.now() - ROOM_POLL_MS + 3000);
+            // Others posted in between: fetch them a few seconds from now (after our ack).
+            queueRoomFetch(m[1], 3000);
         }
         return true;
     }
     m = ROOM_EMPTY_RE.exec(body);
     if (m) {
         pinRoomServer(m[1], server);
-        log(`[Room] No new posts in ${chatTitle(`room:${m[1]}`)} on ${displayName(server)}.`);
+        const key = `room:${m[1]}`;
+        lastRoomFetch.set(key, Date.now());
+        log(`[Room] No new posts in ${chatTitle(key)} on ${displayName(server)}.`);
         return true;
     }
     m = ROOM_GAP_RE.exec(body);
     if (m) {
         const key = `room:${m[1]}`;
+        roomGapSeenAt.set(key, Date.now());
         addMessage(key, {
             id: `roomgap:${server}:${m[1]}:${time}`,
             from: server,
@@ -1158,9 +1192,18 @@ function handleRoomLine(server, body, time) {
     }
     const key = `room:${id}`;
     pinRoomServer(id, server);
+    lastRoomFetch.set(key, Date.now());
     const posts = [];
     for (let i = 2; i < tok.length; i += 4) {
         posts.push({ postId: Number(tok[i]), from: parseInt(tok[i + 1], 16), sent: Number(tok[i + 2]), payload: tok[i + 3] });
+    }
+    // Posts missing before these (a lost push, or pushes we got while not connected): fetch
+    // them. Not right after a "#gap", where the server chose to leave older ones out.
+    const had = conversations[key]?.lastIds?.[server];
+    if (had && posts.length && posts[0].postId > had + 1 &&
+        Date.now() - (roomGapSeenAt.get(key) || 0) > SERVER_BATCH_WAIT_MS) {
+        log(`[Room] Posts ${had + 1}-${posts[0].postId - 1} in ${chatTitle(key)} missing; fetching them.`);
+        queueRoomFetch(id, 3000);
     }
     // Decrypt them all, then add them in order.
     Promise.all(posts.map((p) => decryptRoomPost(id, p.from, p.payload).then(
@@ -1859,6 +1902,9 @@ function handleFromRadio(msg) {
                 startPolling();
                 // Pick up otterNet DMs that arrived while we were away.
                 setTimeout(() => checkInbox(defaultServer()), 5000);
+                // Then catch up on every room (one at a time, as each server is free); this
+                // also tells the servers we're still a member, so they keep pushing to us.
+                for (const k of keys) queueRoomFetch(k.id, ROOM_CATCHUP_DELAY_MS);
             }
             break;
 
