@@ -42,7 +42,7 @@
 // first one that answers it (and then stays with it); before that it uses the default server,
 // which now prefers the otterNet server that most recently replied to us.
 
-const APP_VERSION = "1.9.3";
+const APP_VERSION = "1.9.5";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -801,12 +801,36 @@ function checkInbox(server, manual = false) {
     if (manual) log(`[otterNet] Checking inbox on ${displayName(server)}...`);
 }
 
+// How long to stop polling rooms on a server that says its database is broken.
+const SERVER_DB_ERROR_PAUSE_MS = 2 * 60 * 1000;
+
+// The server says its database isn't working (Pico 1.2.2+ "#dberror ..."): anything we sent
+// through it that it hasn't confirmed will not be saved, so mark it failed, and stop polling
+// its rooms for a while instead of adding traffic it can't answer.
+function handleServerDbError(server, body) {
+    log(`[otterNet] ${displayName(server)}: ${body.slice(1)}`);
+    serverDbErrorUntil.set(server, Date.now() + SERVER_DB_ERROR_PAUSE_MS);
+    for (const [key, conv] of Object.entries(conversations)) {
+        for (const m of conv.messages) {
+            if (m.mine && m.via === server && (m.status === "sending" || m.status === "sent" ||
+                m.status === "relayed" || m.status === "server")) {
+                pendingAcks.delete(m.id);
+                updateMessageStatus(key, m.id, "failed", "server database error");
+            }
+        }
+    }
+}
+
 const DM_LINE_RE = /^#dm (\d+) !([0-9a-f]{8}) (\d+) ([\s\S]*)$/;
 const DM_SAVED_RE = /^dm saved (\d+) !([0-9a-f]{8})$/;
 
 // Batch lines from a server that belong to the otterNet DM protocol rather than the
 // server chat. Returns true if handled (then it isn't shown in the server chat).
 function handleServerLine(server, body, time) {
+    if (body.startsWith("#dberror")) {
+        handleServerDbError(server, body);
+        return false; // also shown in the server's chat
+    }
     if (handleRoomLine(server, body, time)) return true;
     let m = DM_LINE_RE.exec(body);
     if (m) {
@@ -858,6 +882,7 @@ function handleServerLine(server, body, time) {
 
 const lastRoomFetch = new Map(); // "room:<id>" -> ms
 const serverBusyUntil = new Map(); // server num -> ms; don't send it room polls before then
+const serverDbErrorUntil = new Map(); // server num -> ms; its database was broken, so no polls
 const roomCryptoKeys = new Map(); // key id -> CryptoKey
 
 function roomKey(id) {
@@ -985,6 +1010,7 @@ setInterval(() => {
     const now = Date.now();
     if (now - (lastRoomFetch.get(key) || 0) < ROOM_POLL_MS) return;
     if (now < (serverBusyUntil.get(server) || 0)) return;
+    if (now < (serverDbErrorUntil.get(server) || 0)) return;
     fetchRoom(id);
 }, 2000);
 
@@ -1079,15 +1105,24 @@ function handleRoomLine(server, body, time) {
         const key = `room:${m[1]}`;
         const msg = conversations[key]?.messages.findLast(
             (x) => x.mine && x.via === server && x.postId === undefined && x.status !== "failed");
-        if (msg) {
-            msg.postId = Number(m[2]);
-            pendingAcks.delete(msg.id);
-            updateMessageStatus(key, msg.id, "saved");
-        }
         pinRoomServer(m[1], server);
-        log(`[Room] ${displayName(server)} saved post ${m[2]} in ${chatTitle(key)}`);
-        // Check for others' posts a few seconds from now (after our ack for this reply).
-        lastRoomFetch.set(key, Date.now() - ROOM_POLL_MS + 3000);
+        // A resent "#posted" (our ack was slow) finds no unmatched post: nothing more to do.
+        if (!msg) return true;
+        const postId = Number(m[2]);
+        msg.postId = postId;
+        pendingAcks.delete(msg.id);
+        updateMessageStatus(key, msg.id, "saved");
+        log(`[Room] ${displayName(server)} saved post ${postId} in ${chatTitle(key)}`);
+        // If ours is the very next post, we've seen everything up to it: don't fetch it back.
+        const conv = getConversation(key);
+        conv.lastIds = conv.lastIds || {};
+        if (postId === (conv.lastIds[server] || 0) + 1) {
+            conv.lastIds[server] = postId;
+            saveConversations();
+        } else {
+            // Others posted in between: check for them a few seconds from now (after our ack).
+            lastRoomFetch.set(key, Date.now() - ROOM_POLL_MS + 3000);
+        }
         return true;
     }
     m = ROOM_EMPTY_RE.exec(body);
