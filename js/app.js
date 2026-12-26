@@ -57,7 +57,13 @@
 // on the otterNet server (Pico 1.2.13+), "/lnew", "/lists", "/lget", "/ladd" and so on; see
 // the "Shared lists" section below and docs/protocol_spec.md, "Shared Lists".
 
-const APP_VERSION = "1.9.8";
+// 1.0.9 (renumbered from 1.9.9; the 1.x.x numbers above are the old numbering): list fixes. The radio throws away a text sent within 2 s of the one before, so a
+// command sent right after an ack was lost: all texts now go through one paced queue (see
+// writeToRadio). Create can't be tapped twice, only one list change is in flight at a time,
+// a repeated "#ldone"/"#lend" no longer empties what's shown, and a change that fails or gets
+// no answer reloads from the server.
+
+const APP_VERSION = "1.0.9";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -71,6 +77,9 @@ const BROADCAST_ADDR = 0xffffffff;
 const NONCE_ONLY_CONFIG = 69420; // config and channels, no node list
 const NONCE_ONLY_NODES = 69421; // node list only
 const MAX_TEXT_BYTES = 200; // Meshtastic text messages are limited to about 200 bytes
+// Meshtastic firmware drops a text from the app within 2 s of the previous one (PhoneAPI.cpp,
+// RATE_LIMIT_EXCEEDED), acks included. Leave a bit more than that between texts.
+const TEXT_GAP_MS = 2500;
 const MAX_MESSAGES_PER_CHAT = 300;
 // "/dm !xxxxxxxx " takes 14 bytes; the server caps the text itself at 180.
 const DM_MAX_TEXT_BYTES = 180;
@@ -1047,7 +1056,8 @@ function queueRoomFetch(id, delayMs) {
 function roomCanAsk(id, now) {
     const server = roomServer(id);
     return !!server && !!roomKey(id) &&
-        now >= (serverBusyUntil.get(server) || 0) && now >= (serverDbErrorUntil.get(server) || 0);
+        now >= (serverBusyUntil.get(server) || 0) && now >= (serverDbErrorUntil.get(server) || 0) &&
+        !listChangeInFlight(server);
 }
 
 // Every 2 s: send the next due catch-up fetch, else the open room's safety check.
@@ -1267,7 +1277,9 @@ const LIST_TITLE_MAX_BYTES = 64;
 const LIST_ITEM_MAX_BYTES = 84;
 const LIST_REFETCH_MS = 15 * 1000;   // opening a list reloads it unless it did so this recently
 const LISTS_REFETCH_MS = 60 * 1000;  // opening the Lists menu reloads the index after this long
-const LIST_REPLY_TIMEOUT_MS = 90 * 1000; // a change with no answer by then has failed
+// A change with no answer by then has failed. Shorter than SERVER_BATCH_WAIT_MS, so the next
+// change is never sent while this one could still be matched to its reply.
+const LIST_REPLY_TIMEOUT_MS = 55 * 1000;
 // Reserved for typed items (price, dates...): text, then fields after this character.
 const LIST_FIELD_SEP = "\u001f";
 const LIST_MODES = {
@@ -1429,23 +1441,35 @@ function queueListFetch(scope, id, delayMs = 0) {
     queueListCommand(scope, `/lget ${scope} ${id}`, null, delayMs);
 }
 
+// Is a change sent to this server still unanswered? A new command would make the server drop
+// its reply. (A room push arriving meanwhile clears serverBusyUntil, so that isn't enough.)
+function listChangeInFlight(server) {
+    for (const ops of listPending.values()) if (ops.some((o) => o.server === server)) return true;
+    return false;
+}
+
 setInterval(() => {
     const now = Date.now();
-    // Changes the server never answered have failed.
+    // Changes the server never answered have failed (or its reply was lost: reload to see).
     for (const [scope, ops] of listPending) {
-        while (ops.length && now - ops[0].sentAt > LIST_REPLY_TIMEOUT_MS) listOpFailed(scope, ops.shift(), "no answer from the server");
+        while (ops.length && now - ops[0].sentAt > LIST_REPLY_TIMEOUT_MS) {
+            listOpFailed(scope, ops.shift(), "no answer from the server. Reloading to check.");
+        }
     }
     if (!ready) return;
     const i = listOutbox.findIndex((e) => now >= e.notBefore &&
-        now >= (serverBusyUntil.get(e.server) || 0) && now >= (serverDbErrorUntil.get(e.server) || 0));
+        now >= (serverBusyUntil.get(e.server) || 0) && now >= (serverDbErrorUntil.get(e.server) || 0) &&
+        !listChangeInFlight(e.server));
     if (i < 0) return;
     const [e] = listOutbox.splice(i, 1);
     serverBusyUntil.set(e.server, now + SERVER_BATCH_WAIT_MS); // until its reply comes in
     if (e.op) {
         e.op.sentAt = now;
+        e.op.server = e.server;
         if (!listPending.has(e.scope)) listPending.set(e.scope, []);
         listPending.get(e.scope).push(e.op);
     }
+    if (e.text === `/lists ${e.scope}`) listIndexIncoming.delete(e.scope); // start clean
     sendHiddenText(e.server, e.text, "[Lists]");
 }, 1000);
 
@@ -1469,6 +1493,11 @@ const LIST_OP_NAMES = { new: "Making the list", add: "Adding", edit: "Saving the
 function listOpFailed(scope, op, why) {
     const what = op ? LIST_OP_NAMES[op.kind] : "A list change";
     log(`[Lists] ${what} failed: ${why}`);
+    // What we show may be out of date (or the change went through after all): ask the server.
+    if (op && scopes.has(scope)) {
+        if (op.kind === "new" || op.kind === "drop") queueListsFetch(scope, 3000, true);
+        else queueListFetch(scope, op.listId, 3000);
+    }
     if (openList?.scope === scope) {
         setListStatus(`✗ ${what} failed: ${why}`, true);
         renderListView();
@@ -1529,6 +1558,7 @@ function handleListLine(server, body) {
             const op = takeListOp(scope, "new");
             d.lists[listId] = { id: listId, owner: me, mode: op?.mode || "open", rev: 0, count: 0,
                 title: op?.title || "(untitled)", items: [], fetchedAt: now };
+            if (!op) queueListsFetch(scope, 3000, true); // a late reply: get the real title
             log(`[Lists] Made list ${listId} "${d.lists[listId].title}" in ${chatTitle(scopes.get(scope).chatKey)}`);
             if (openList?.scope === scope && openList.id === null) {
                 showListView(openList.chatKey, scope, listId, { replace: true });
@@ -1550,6 +1580,11 @@ function handleListLine(server, body) {
         case "ldone": {
             const incoming = listIndexIncoming.get(scope) || new Map();
             listIndexIncoming.delete(scope);
+            // The same "#ldone" again (our ack was lost) comes without its lists: keep what we have.
+            if (incoming.size < Number(tok[2])) {
+                log(`[Lists] "${body}" came with ${incoming.size} list(s), a repeat or a lost part: ignored`);
+                return true;
+            }
             Promise.all(incoming.values()).then((entries) => {
                 const old = d.lists;
                 d.lists = {};
@@ -1592,7 +1627,11 @@ function handleListLine(server, body) {
             break;
         case "lend": {
             const k = `${scope}:${listId}`;
-            const acc = listItemsIncoming.get(k) || { head: null, items: new Map() };
+            const acc = listItemsIncoming.get(k);
+            if (!acc) { // the same "#lend" again (our ack was lost): already applied
+                log(`[Lists] "${body}" is a repeat, ignored`);
+                return true;
+            }
             listItemsIncoming.delete(k);
             Promise.all([acc.head, Promise.all(acc.items.values())]).then(([head, items]) => {
                 const l = d.lists[listId] || (d.lists[listId] = { id: listId, owner: 0, mode: "open", title: "📋 List" });
@@ -1623,14 +1662,15 @@ function handleListLine(server, body) {
                 list.items.push({ id: Number(tok[3]), author: me, editor: me, time: Math.floor(now / 1000), text: op.text });
                 list.count = list.items.length;
                 noteListRev(scope, list, Number(tok[4]));
-            }
+            } else queueListFetch(scope, listId, 3000); // a late reply: get the item itself
             break;
         }
         case "ledited": {
             const op = takeListOp(scope, "edit");
             const item = list?.items.find((x) => x.id === Number(tok[3]));
             if (item && op) Object.assign(item, { text: op.text, editor: me, time: Math.floor(now / 1000) });
-            if (list) noteListRev(scope, list, Number(tok[4]));
+            if (list && op) noteListRev(scope, list, Number(tok[4]));
+            else queueListFetch(scope, listId, 3000);
             break;
         }
         case "ldeleted": {
@@ -1697,6 +1737,9 @@ function refreshListsMenu() {
 
 // ----- List view -----
 
+// Is a change of this kind to this list (null = a new list) still on its way?
+const listOpWaiting = (scope, listId, kind) => pendingListOps(scope, listId).some((o) => o.kind === kind);
+
 function setListStatus(text, isError = false) {
     listStatusEl.textContent = text;
     listStatusEl.classList.toggle("error", isError);
@@ -1751,7 +1794,8 @@ function renderListView() {
     listSettingsForm.hidden = !(isNew || (isOwner && listSettingsOpen));
     $("list-set-save").textContent = isNew ? "Create" : "Save";
     $("list-set-delete").hidden = isNew;
-    $("list-set-save").disabled = !ready;
+    $("list-set-save").disabled = !ready || (isNew && listOpWaiting(scope, null, "new"));
+    $("list-set-delete").disabled = !ready || (!isNew && listOpWaiting(scope, id, "drop"));
     renderListSettingsBytes();
 
     listItemsEl.hidden = isNew;
@@ -1883,8 +1927,10 @@ listSettingsForm.addEventListener("submit", async (e) => {
     }
     const payload = await encryptListText(scope, 0, "T", title);
     if (id === null) {
+        if (listOpWaiting(scope, null, "new")) return; // a second tap would make a second list
         if (queueListCommand(scope, `/lnew ${scope} ${mode} ${payload}`, { kind: "new", listId: null, title, mode })) {
-            setListStatus("Making the list…");
+            setListStatus("Making the list… this can take a minute over the radio.");
+            renderListView();
         }
         return;
     }
@@ -1920,10 +1966,12 @@ $("list-set-cancel").addEventListener("click", () => {
 $("list-set-delete").addEventListener("click", () => {
     if (!openList || openList.id === null || !ready) return;
     const { scope, id } = openList;
+    if (listOpWaiting(scope, id, "drop")) return;
     const list = listStore[scope]?.lists[id];
     if (!confirm(`Delete the list "${list?.title || id}" and everything in it, for everyone?`)) return;
     queueListCommand(scope, `/ldrop ${scope} ${id}`, { kind: "drop", listId: id });
-    setListStatus("Deleting the list…");
+    setListStatus("Deleting the list… this can take a minute over the radio.");
+    renderListView();
 });
 
 $("list-refresh").addEventListener("click", () => {
@@ -2518,7 +2566,28 @@ function gattOp(label, fn, retries = 2) {
     return p;
 }
 
-async function writeToRadio(init) {
+let textQueue = Promise.resolve(); // texts waiting their turn, one after another
+let lastTextAt = 0;
+
+// Write one ToRadio message. Texts are spaced TEXT_GAP_MS apart, in the order they were asked for.
+function writeToRadio(init) {
+    const isText = init.payloadVariant.case === "packet" &&
+        init.payloadVariant.value.payloadVariant?.value?.portnum === Portnums.PortNum.TEXT_MESSAGE_APP;
+    if (!isText) return writeToRadioNow(init);
+    const p = textQueue.then(async () => {
+        const wait = Math.min(TEXT_GAP_MS, lastTextAt + TEXT_GAP_MS - Date.now());
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        try {
+            await writeToRadioNow(init);
+        } finally {
+            lastTextAt = Date.now();
+        }
+    });
+    textQueue = p.catch(() => {});
+    return p;
+}
+
+async function writeToRadioNow(init) {
     const char = toRadio; // keep our own reference in case a disconnect clears toRadio
     if (!char) throw new Error("toRadio is not set. Either the radio disconnected, or connect() never looked it up.");
     const bytes = toBinary(Mesh.ToRadioSchema, create(Mesh.ToRadioSchema, init));
