@@ -63,7 +63,12 @@
 // a repeated "#ldone"/"#lend" no longer empties what's shown, and a change that fails or gets
 // no answer reloads from the server.
 
-const APP_VERSION = "1.0.9";
+// 1.0.10: faster lists. Your changes go ahead of reloads and room checks; a list isn't fetched
+// when the index shows we already have it (or that it's empty); a deleted list shows as
+// "deleting" at once; the Lists menu says when it was last updated. Understands the Pico
+// 1.2.16 replies that pack several lines into one part, joined by " ~ ".
+
+const APP_VERSION = "1.0.10";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -1057,7 +1062,8 @@ function roomCanAsk(id, now) {
     const server = roomServer(id);
     return !!server && !!roomKey(id) &&
         now >= (serverBusyUntil.get(server) || 0) && now >= (serverDbErrorUntil.get(server) || 0) &&
-        !listChangeInFlight(server);
+        !listChangeInFlight(server) &&
+        !listOutbox.some((e) => e.server === server && now >= e.notBefore); // lists go first
 }
 
 // Every 2 s: send the next due catch-up fetch, else the open room's safety check.
@@ -1275,7 +1281,8 @@ function handleRoomLine(server, body, time) {
 
 const LIST_TITLE_MAX_BYTES = 64;
 const LIST_ITEM_MAX_BYTES = 84;
-const LIST_REFETCH_MS = 15 * 1000;   // opening a list reloads it unless it did so this recently
+const LIST_REFETCH_MS = 60 * 1000;   // opening a list reloads it unless it did so this recently
+const LISTS_WAIT_MS = 100 * 1000;    // how long the menu says "Reloading" (the server's 3 tries take 90 s)
 const LISTS_REFETCH_MS = 60 * 1000;  // opening the Lists menu reloads the index after this long
 // A change with no answer by then has failed. Shorter than SERVER_BATCH_WAIT_MS, so the next
 // change is never sent while this one could still be matched to its reply.
@@ -1457,9 +1464,19 @@ setInterval(() => {
         }
     }
     if (!ready) return;
-    const i = listOutbox.findIndex((e) => now >= e.notBefore &&
+    // A queued reload of a list that's no longer open can wait until it's opened again.
+    for (let k = listOutbox.length - 1; k >= 0; k--) {
+        const m = /^\/lget (\S+) (\d+)$/.exec(listOutbox[k].text);
+        if (!m || (openList?.scope === m[1] && openList.id === Number(m[2]))) continue;
+        const l = listStore[m[1]]?.lists[m[2]];
+        if (l) l.fetchedAt = 0;
+        listOutbox.splice(k, 1);
+    }
+    const canSend = (e) => (now >= e.notBefore &&
         now >= (serverBusyUntil.get(e.server) || 0) && now >= (serverDbErrorUntil.get(e.server) || 0) &&
         !listChangeInFlight(e.server));
+    let i = listOutbox.findIndex((e) => e.op && canSend(e)); // changes before reloads
+    if (i < 0) i = listOutbox.findIndex(canSend);
     if (i < 0) return;
     const [e] = listOutbox.splice(i, 1);
     serverBusyUntil.set(e.server, now + SERVER_BATCH_WAIT_MS); // until its reply comes in
@@ -1493,6 +1510,11 @@ const LIST_OP_NAMES = { new: "Making the list", add: "Adding", edit: "Saving the
 function listOpFailed(scope, op, why) {
     const what = op ? LIST_OP_NAMES[op.kind] : "A list change";
     log(`[Lists] ${what} failed: ${why}`);
+    if (op?.kind === "drop") {
+        const l = listStore[scope]?.lists[op.listId];
+        if (l) l.dropFailed = true; // the Lists menu says so
+        refreshListsMenu();
+    }
     // What we show may be out of date (or the change went through after all): ask the server.
     if (op && scopes.has(scope)) {
         if (op.kind === "new" || op.kind === "drop") queueListsFetch(scope, 3000, true);
@@ -1508,6 +1530,7 @@ function listOpFailed(scope, op, why) {
 // changed the list meanwhile: reload it.
 function noteListRev(scope, list, rev) {
     const expected = list.rev === undefined ? null : list.rev + 1;
+    if (expected === rev && list.itemsRev === list.rev) list.itemsRev = rev; // still complete
     list.rev = rev;
     if (expected !== rev) queueListFetch(scope, list.id, 3000);
 }
@@ -1518,8 +1541,20 @@ const LIST_LINE_RE = /^#(lnew|lists|ldone|lhead|li|lend|lmore|lgone|ladded|ledit
 const LIST_WRITE_REPLIES = new Set(["lnew", "ladded", "ledited", "ldeleted", "lset", "ldropped"]);
 const recentListReplies = new Map(); // write reply text -> ms first seen
 
+// Forget queued changes to a list that no longer exists.
+function dropQueuedListOps(scope, listId) {
+    for (let i = listOutbox.length - 1; i >= 0; i--) {
+        if (listOutbox[i].scope === scope && listOutbox[i].op?.listId === listId) listOutbox.splice(i, 1);
+    }
+}
+
 // List lines from a server. Returns true if handled.
 function handleListLine(server, body) {
+    // Pico 1.2.16+ packs several lines into one part. Payloads are base64url, so never contain "~".
+    if (/^#(lists|lhead|li) /.test(body) && body.includes(" ~ ")) {
+        for (const line of body.split(" ~ ")) handleListLine(server, line);
+        return true;
+    }
     const m = LIST_LINE_RE.exec(body);
     if (!m) return false;
     const kind = m[1];
@@ -1556,7 +1591,7 @@ function handleListLine(server, body) {
     switch (kind) {
         case "lnew": {
             const op = takeListOp(scope, "new");
-            d.lists[listId] = { id: listId, owner: me, mode: op?.mode || "open", rev: 0, count: 0,
+            d.lists[listId] = { id: listId, owner: me, mode: op?.mode || "open", rev: 0, itemsRev: 0, count: 0,
                 title: op?.title || "(untitled)", items: [], fetchedAt: now };
             if (!op) queueListsFetch(scope, 3000, true); // a late reply: get the real title
             log(`[Lists] Made list ${listId} "${d.lists[listId].title}" in ${chatTitle(scopes.get(scope).chatKey)}`);
@@ -1590,7 +1625,10 @@ function handleListLine(server, body) {
                 d.lists = {};
                 for (const e of entries) {
                     const had = old[e.id];
-                    d.lists[e.id] = { ...e, items: had?.items || [], fetchedAt: had && had.rev === e.rev ? had.fetchedAt : 0 };
+                    // Items are up to date if we loaded them at this rev, or there are none.
+                    const itemsRev = e.count === 0 ? e.rev : had?.itemsRev;
+                    d.lists[e.id] = { ...e, items: e.count === 0 ? [] : had?.items || [], itemsRev,
+                        fetchedAt: itemsRev === e.rev ? Date.now() : 0, dropFailed: had?.dropFailed };
                 }
                 d.listedAt = Date.now();
                 saveLists();
@@ -1638,7 +1676,7 @@ function handleListLine(server, body) {
                 if (head) Object.assign(l, head);
                 l.items = items.sort((a, b) => a.id - b.id);
                 l.count = l.items.length;
-                l.rev = Number(tok[3]);
+                l.rev = l.itemsRev = Number(tok[3]);
                 l.fetchedAt = Date.now();
                 saveLists();
                 log(`[Lists] "${l.title}": ${l.count} item(s)`);
@@ -1649,6 +1687,7 @@ function handleListLine(server, body) {
         }
         case "lgone":
             delete d.lists[listId];
+            dropQueuedListOps(scope, listId);
             saveLists();
             refreshListsMenu();
             if (openList?.scope === scope && openList.id === listId) {
@@ -1695,6 +1734,7 @@ function handleListLine(server, body) {
         case "ldropped":
             takeListOp(scope, "drop");
             delete d.lists[listId];
+            dropQueuedListOps(scope, listId);
             log(`[Lists] Deleted list ${listId}.`);
             if (openList?.scope === scope && openList.id === listId) openChat(openList.chatKey, { push: false });
             break;
@@ -1719,11 +1759,25 @@ function listsMenuItems(chatKey) {
     }
     const d = listStore[scope];
     const lists = Object.values(d?.lists || {}).sort((a, b) => a.title.localeCompare(b.title));
-    const items = lists.map((l) => ({ label: `📋 ${l.title} (${l.count ?? l.items.length})`, action: () => showListView(chatKey, scope, l.id) }));
+    const items = lists.map((l) => (listOpWaiting(scope, l.id, "drop")
+        ? { label: `🗑 ${l.title}: deleting…`, disabled: true }
+        : { label: `📋 ${l.title} (${l.count ?? l.items.length})${l.dropFailed ? " ⚠ not deleted" : ""}`,
+            action: () => showListView(chatKey, scope, l.id) }));
     if (!lists.length) items.push({ label: d?.listedAt ? "No lists here yet." : "Checking for lists…", disabled: true });
     items.push({ label: "＋ New list", action: () => showListView(chatKey, scope, null) });
-    items.push({ label: "↻ Reload lists", action: () => queueListsFetch(scope, 0, true) });
     if (ready && Date.now() - (d?.listedAt || 0) > LISTS_REFETCH_MS) queueListsFetch(scope);
+    const asked = listsAskedAt.get(scope) || 0;
+    if (ready && asked > (d?.listedAt || 0) && Date.now() - asked < LISTS_WAIT_MS) {
+        items.push({ label: "↻ Reloading… can take a minute", disabled: true });
+    } else {
+        const age = d?.listedAt ? ` (updated ${timeAgo(Math.floor(d.listedAt / 1000))})` : "";
+        items.push({ label: `↻ Reload lists${age}`, action: () => {
+            if (!ready) return;
+            queueListsFetch(scope, 0, true);
+            // Reopen the menu so the result shows (after this click has closed it).
+            setTimeout(() => { if (openMenu !== listsMenuEl) listsMenuEl.querySelector(".menu-btn").click(); }, 0);
+        } });
+    }
     return items;
 }
 
@@ -1969,9 +2023,10 @@ $("list-set-delete").addEventListener("click", () => {
     if (listOpWaiting(scope, id, "drop")) return;
     const list = listStore[scope]?.lists[id];
     if (!confirm(`Delete the list "${list?.title || id}" and everything in it, for everyone?`)) return;
-    queueListCommand(scope, `/ldrop ${scope} ${id}`, { kind: "drop", listId: id });
-    setListStatus("Deleting the list… this can take a minute over the radio.");
-    renderListView();
+    dropQueuedListOps(scope, id); // no point saving changes to it first
+    if (list) delete list.dropFailed;
+    if (!queueListCommand(scope, `/ldrop ${scope} ${id}`, { kind: "drop", listId: id })) return;
+    $("list-back").click(); // the Lists menu shows it as "deleting" until the server confirms
 });
 
 $("list-refresh").addEventListener("click", () => {
