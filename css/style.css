@@ -441,6 +441,97 @@ h1 .version {
     color: #ff8a9a;
 }
 
+/* ---------- Shared lists ---------- */
+
+.list-settings {
+    padding: 12px;
+    margin: 8px 0;
+    background-color: #1e1e1e;
+    border-radius: 8px;
+}
+
+.list-settings select {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    font: inherit;
+    background: #222;
+    color: #fff;
+    border: 1px solid #444;
+    border-radius: 6px;
+    padding: 6px;
+}
+
+#list-status {
+    margin-top: 6px;
+}
+
+#list-items {
+    max-height: calc(100vh - 300px);
+    overflow-y: auto;
+}
+
+#list-items:empty::after {
+    content: "No items yet.";
+    display: block;
+    padding: 10px 8px;
+    color: #888;
+}
+
+.list-item {
+    cursor: default;
+    align-items: center;
+}
+
+.list-item .row-title {
+    white-space: normal;
+    word-wrap: break-word;
+}
+
+.list-item.pending {
+    opacity: 0.55;
+}
+
+.list-item .icon-btn {
+    font-size: 1.1em;
+    padding: 4px 8px;
+}
+
+#list-add-form {
+    display: flex;
+    gap: 8px;
+    padding-top: 8px;
+}
+
+#list-add-input {
+    flex: 1;
+    min-width: 0;
+}
+
+#list-add-btn {
+    padding: 10px 18px;
+    background-color: #03dac6;
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+    font-weight: bold;
+}
+
+#list-add-btn:disabled {
+    background-color: #444;
+    cursor: not-allowed;
+}
+
+#list-add-bytes,
+#list-set-bytes {
+    text-align: right;
+    min-height: 1.2em;
+}
+
+.over {
+    color: #ff8a9a;
+}
+
 /* ---------- Keys tab ---------- */
 
 .key-actions {

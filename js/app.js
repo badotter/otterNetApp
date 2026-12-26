@@ -52,7 +52,12 @@
 // ROOM_SAFETY_POLL_MS while a room is open. Fetches wait in roomCatchUp until the server is
 // free (never mid-reply), so one server gets one at a time.
 
-const APP_VERSION = "1.9.7";
+// 1.9.8: shared lists. Rooms and channels get a Lists menu: make a list, add items, edit or
+// delete your own (the list's owner can change anything), and set who may add. Stored blind
+// on the otterNet server (Pico 1.2.13+), "/lnew", "/lists", "/lget", "/ladd" and so on; see
+// the "Shared lists" section below and docs/protocol_spec.md, "Shared Lists".
+
+const APP_VERSION = "1.9.8";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -374,6 +379,7 @@ function renderChatList() {
 function openChat(key, { push = true } = {}) {
     getConversation(key);
     openChatKey = key;
+    hideListView();
     switchTab("chats");
     chatListView.hidden = true;
     chatView.hidden = false;
@@ -390,10 +396,12 @@ function openChat(key, { push = true } = {}) {
     if (key.startsWith("room:") && Date.now() - (lastRoomFetch.get(key) || 0) > ROOM_REFETCH_MS) {
         queueRoomFetch(key.slice(5), 0);
     }
+    chatScope(key); // works out a channel's list scope ahead of its Lists menu
 }
 
 function closeChat() {
     openChatKey = null;
+    hideListView();
     chatView.hidden = true;
     chatListView.hidden = false;
     renderChatList();
@@ -474,8 +482,11 @@ function fillMenu(def, list) {
     );
 }
 
-for (const def of SERVER_MENUS) {
+// Builds one dropdown into the command bar. `kind` is "server" (DMs with an otterNet server)
+// or "lists" (room and channel chats); renderCommandBar shows the ones for the open chat.
+function buildMenu(def, kind) {
     const menu = el("div", "menu");
+    menu.dataset.kind = kind;
     const btn = el("button", "chip menu-btn", `${def.label} ▾`);
     btn.type = "button";
     btn.setAttribute("aria-haspopup", "menu");
@@ -490,7 +501,10 @@ for (const def of SERVER_MENUS) {
     });
     menu.append(btn, list);
     commandBar.appendChild(menu);
+    return menu;
 }
+
+for (const def of SERVER_MENUS) buildMenu(def, "server");
 
 // A tap anywhere outside the open menu, or Escape, closes it.
 document.addEventListener("click", (e) => {
@@ -500,12 +514,18 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeMenus();
 });
 
-// Show the bar only in a DM with an otterNet server, and enable it only when we can send.
+// Server menus show in a DM with an otterNet server, enabled only when we can send. The
+// Lists menu shows in rooms and channels, and works offline too (it shows saved lists).
 function renderCommandBar() {
-    const show = !!openChatKey?.startsWith("dm:") && isOtterNetServer(Number(openChatKey.slice(3)));
-    commandBar.hidden = !show;
-    for (const btn of commandBar.querySelectorAll(".menu-btn")) btn.disabled = !ready;
-    if (!show || !ready) closeMenus();
+    const server = !!openChatKey?.startsWith("dm:") && isOtterNetServer(Number(openChatKey.slice(3)));
+    const lists = !!openChatKey && (openChatKey.startsWith("room:") || openChatKey.startsWith("ch:"));
+    commandBar.hidden = !server && !lists;
+    for (const menu of commandBar.querySelectorAll(".menu")) {
+        const isLists = menu.dataset.kind === "lists";
+        menu.hidden = isLists ? !lists : !server;
+        menu.querySelector(".menu-btn").disabled = !isLists && !ready;
+    }
+    if (commandBar.hidden || (!ready && openMenu?.dataset.kind !== "lists")) closeMenus();
 }
 
 function statusText(m) {
@@ -588,6 +608,7 @@ function updateComposer() {
     byteCountEl.classList.toggle("over", bytes > limit);
     sendBtn.disabled = !ready || bytes === 0 || bytes > limit;
     renderCommandBar();
+    renderListView(); // connect/disconnect enables or disables its buttons too
 }
 
 // Send what's in the message box to the open chat.
@@ -845,6 +866,7 @@ function handleServerLine(server, body, time) {
         return false; // also shown in the server's chat
     }
     if (handleRoomLine(server, body, time)) return true;
+    if (handleListLine(server, body)) return true;
     let m = DM_LINE_RE.exec(body);
     if (m) {
         const from = parseInt(m[2], 16);
@@ -1233,6 +1255,688 @@ function handleRoomLine(server, body, time) {
         });
     return true;
 }
+
+// ---------- Shared lists (stored blind on a server, scoped to a room or a channel) ----------
+// Protocol: docs/protocol_spec.md, "Shared Lists". Every room and every channel has a "Lists"
+// menu. A room's lists use the room key; a channel's use a key made from its name and PSK, so
+// everyone on that channel (and nobody else) can read them. The server can't read titles or
+// items, but knows who wrote each one and enforces the list's edit mode: the owner can change
+// anything, others only their own items.
+
+const LIST_TITLE_MAX_BYTES = 64;
+const LIST_ITEM_MAX_BYTES = 84;
+const LIST_REFETCH_MS = 15 * 1000;   // opening a list reloads it unless it did so this recently
+const LISTS_REFETCH_MS = 60 * 1000;  // opening the Lists menu reloads the index after this long
+const LIST_REPLY_TIMEOUT_MS = 90 * 1000; // a change with no answer by then has failed
+// Reserved for typed items (price, dates...): text, then fields after this character.
+const LIST_FIELD_SEP = "\u001f";
+const LIST_MODES = {
+    open: "anyone can add",
+    owner: "only the owner adds",
+    locked: "locked",
+};
+
+// Cache, saved in this browser: { "<scope>": { server, listedAt, lists: { "<id>": { id, owner,
+// mode, rev, count, title, items: [{ id, author, editor, time (s), text }], fetchedAt } } } }
+const listStore = store.get("lists", {});
+const saveLists = () => store.set("lists", listStore);
+
+const scopes = new Map();       // scope id -> { chatKey, cryptoKey: Promise<CryptoKey> }
+const chatScopeIds = new Map(); // "ch:<n>" -> { sig, id }: the scope id worked out for that channel
+const listOutbox = [];          // commands waiting for their server to be free: { server, scope, text, op, notBefore }
+const listPending = new Map();  // scope -> changes sent and not yet answered, oldest first
+const listIndexIncoming = new Map(); // scope -> Map(list id -> Promise<entry>) from "#lists" parts
+const listItemsIncoming = new Map(); // "<scope>:<id>" -> { head: Promise|null, items: Map(id -> Promise) }
+const listsAskedAt = new Map(); // scope -> ms we last sent "/lists"
+
+let openList = null;            // { chatKey, scope, id } (id null = the new-list form)
+let listSettingsOpen = false;
+
+const listView = $("list-view");
+const listItemsEl = $("list-items");
+const listAddInput = $("list-add-input");
+const listAddBtn = $("list-add-btn");
+const listStatusEl = $("list-status");
+const listSettingsForm = $("list-settings");
+const listSetTitle = $("list-set-title");
+const listSetMode = $("list-set-mode");
+
+const utf8Len = (s) => new TextEncoder().encode(s).length;
+const hexOf = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+const listItemText = (t) => t.split(LIST_FIELD_SEP)[0];
+
+// The scope id of a chat, if it's already known (rooms always; channels once worked out).
+function knownScope(chatKey) {
+    if (!chatKey) return null;
+    const [kind, ref] = chatKey.split(":");
+    if (kind === "room") {
+        if (!roomKey(ref)) return null;
+        if (!scopes.has(ref)) scopes.set(ref, { chatKey, cryptoKey: roomCryptoKey(ref) });
+        return ref;
+    }
+    if (kind !== "ch") return null;
+    const ch = channels.get(Number(ref));
+    const cached = chatScopeIds.get(chatKey);
+    return ch?.psk !== undefined && cached?.sig === `${ch.name}\n${ch.psk}` ? cached.id : null;
+}
+
+// Works out a chat's scope id (and its list key). Null if the chat has no scope, or it's a
+// channel whose PSK the app hasn't seen yet (that comes from the radio on connecting).
+async function chatScope(chatKey) {
+    const known = knownScope(chatKey);
+    if (known || !chatKey?.startsWith("ch:")) return known;
+    const ch = channels.get(Number(chatKey.slice(3)));
+    if (!ch || ch.psk === undefined) return null;
+    const enc = new TextEncoder();
+    const psk = b64ToBytes(ch.psk);
+    const hash = async (label) => {
+        const head = enc.encode(`${label}\n${ch.name}\n`);
+        const buf = new Uint8Array(head.length + psk.length);
+        buf.set(head);
+        buf.set(psk, head.length);
+        return new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+    };
+    const id = hexOf((await hash("otterNet channel list")).slice(0, 4));
+    const keyBytes = await hash("otterNet list key");
+    scopes.set(id, {
+        chatKey,
+        cryptoKey: crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt", "decrypt"]),
+    });
+    chatScopeIds.set(chatKey, { sig: `${ch.name}\n${ch.psk}`, id });
+    return id;
+}
+
+function scopeData(scope) {
+    if (!listStore[scope]) listStore[scope] = { lists: {} };
+    return listStore[scope];
+}
+
+// The server a scope's lists live on: a room's own server; for a channel, the first server
+// that answered it, else the default server.
+function scopeServer(scope) {
+    const info = scopes.get(scope);
+    if (info?.chatKey.startsWith("room:")) return roomServer(scope);
+    return listStore[scope]?.server || defaultServer();
+}
+
+function pinScopeServer(scope, server) {
+    if (scopes.get(scope)?.chatKey.startsWith("room:")) {
+        pinRoomServer(scope, server);
+        return;
+    }
+    const d = scopeData(scope);
+    if (d.server) return;
+    d.server = server;
+    saveLists();
+}
+
+// AAD: scope id (4) | node that encrypted it (4, BE) | list id (4, BE) | "T" title or "I" item.
+function listAad(scope, sender, listId, kind) {
+    const aad = new Uint8Array(13);
+    for (let i = 0; i < 4; i++) aad[i] = parseInt(scope.slice(i * 2, i * 2 + 2), 16);
+    const dv = new DataView(aad.buffer);
+    dv.setUint32(4, sender >>> 0);
+    dv.setUint32(8, listId >>> 0);
+    aad[12] = kind.charCodeAt(0);
+    return aad;
+}
+
+async function encryptListText(scope, listId, kind, text) {
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: nonce, additionalData: listAad(scope, myNodeNum, listId, kind), tagLength: 128 },
+        await scopes.get(scope).cryptoKey, new TextEncoder().encode(text)));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(nonce);
+    out.set(ct, 12);
+    return b64url(out);
+}
+
+async function decryptListText(scope, sender, listId, kind, payload) {
+    try {
+        const bytes = b64ToBytes(payload);
+        const pt = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: bytes.slice(0, 12), additionalData: listAad(scope, sender, listId, kind), tagLength: 128 },
+            await scopes.get(scope).cryptoKey, bytes.slice(12));
+        return new TextDecoder().decode(pt);
+    } catch {
+        return kind === "T" ? "🔒 (can't read title)" : "🔒 (can't read this item)";
+    }
+}
+
+// ----- Sending: one command at a time per server, never while it's mid-reply to us -----
+
+function queueListCommand(scope, text, op = null, delayMs = 0) {
+    const server = scopeServer(scope);
+    if (!server) {
+        setListStatus("No otterNet server known yet.", true);
+        return false;
+    }
+    if (!op && listOutbox.some((e) => e.text === text)) return true; // that read is already waiting
+    listOutbox.push({ server, scope, text, op, notBefore: Date.now() + delayMs });
+    return true;
+}
+
+function queueListsFetch(scope, delayMs = 0, force = false) {
+    if (!force && Date.now() - (listsAskedAt.get(scope) || 0) < 30 * 1000) return;
+    listsAskedAt.set(scope, Date.now());
+    queueListCommand(scope, `/lists ${scope}`, null, delayMs);
+}
+
+function queueListFetch(scope, id, delayMs = 0) {
+    const list = listStore[scope]?.lists[id];
+    if (list) list.fetchedAt = Date.now(); // asked; the reply sets it again
+    queueListCommand(scope, `/lget ${scope} ${id}`, null, delayMs);
+}
+
+setInterval(() => {
+    const now = Date.now();
+    // Changes the server never answered have failed.
+    for (const [scope, ops] of listPending) {
+        while (ops.length && now - ops[0].sentAt > LIST_REPLY_TIMEOUT_MS) listOpFailed(scope, ops.shift(), "no answer from the server");
+    }
+    if (!ready) return;
+    const i = listOutbox.findIndex((e) => now >= e.notBefore &&
+        now >= (serverBusyUntil.get(e.server) || 0) && now >= (serverDbErrorUntil.get(e.server) || 0));
+    if (i < 0) return;
+    const [e] = listOutbox.splice(i, 1);
+    serverBusyUntil.set(e.server, now + SERVER_BATCH_WAIT_MS); // until its reply comes in
+    if (e.op) {
+        e.op.sentAt = now;
+        if (!listPending.has(e.scope)) listPending.set(e.scope, []);
+        listPending.get(e.scope).push(e.op);
+    }
+    sendHiddenText(e.server, e.text, "[Lists]");
+}, 1000);
+
+// The oldest change of this kind (any kind if null) waiting for an answer in this scope.
+function takeListOp(scope, kind) {
+    const ops = listPending.get(scope);
+    if (!ops) return null;
+    const i = kind ? ops.findIndex((o) => o.kind === kind) : 0;
+    return i >= 0 && i < ops.length ? ops.splice(i, 1)[0] : null;
+}
+
+// Changes not yet answered (queued or sent) for one list, for showing them greyed out.
+function pendingListOps(scope, listId) {
+    const queued = listOutbox.filter((e) => e.scope === scope && e.op).map((e) => e.op);
+    return [...(listPending.get(scope) || []), ...queued].filter((o) => o.listId === listId);
+}
+
+const LIST_OP_NAMES = { new: "Making the list", add: "Adding", edit: "Saving the change", del: "Deleting",
+    set: "Saving settings", drop: "Deleting the list" };
+
+function listOpFailed(scope, op, why) {
+    const what = op ? LIST_OP_NAMES[op.kind] : "A list change";
+    log(`[Lists] ${what} failed: ${why}`);
+    if (openList?.scope === scope) {
+        setListStatus(`✗ ${what} failed: ${why}`, true);
+        renderListView();
+    }
+}
+
+// Every change replies with the list's new rev. If it jumped by more than one, somebody else
+// changed the list meanwhile: reload it.
+function noteListRev(scope, list, rev) {
+    const expected = list.rev === undefined ? null : list.rev + 1;
+    list.rev = rev;
+    if (expected !== rev) queueListFetch(scope, list.id, 3000);
+}
+
+// ----- Replies -----
+
+const LIST_LINE_RE = /^#(lnew|lists|ldone|lhead|li|lend|lmore|lgone|ladded|ledited|ldeleted|lset|ldropped|lerr) /;
+const LIST_WRITE_REPLIES = new Set(["lnew", "ladded", "ledited", "ldeleted", "lset", "ldropped"]);
+const recentListReplies = new Map(); // write reply text -> ms first seen
+
+// List lines from a server. Returns true if handled.
+function handleListLine(server, body) {
+    const m = LIST_LINE_RE.exec(body);
+    if (!m) return false;
+    const kind = m[1];
+    const tok = body.split(" ");
+    const scope = tok[1];
+    // A write reply resent by the server (our ack was lost) must not be applied twice. Each one
+    // carries a new rev or id, so the same text again is always a repeat. (Fetch parts can
+    // legitimately repeat and are harmless to apply again.)
+    if (LIST_WRITE_REPLIES.has(kind)) {
+        const t = Date.now();
+        for (const [b, at] of recentListReplies) if (t - at > BATCH_REPEAT_WINDOW_MS) recentListReplies.delete(b);
+        if (recentListReplies.has(body)) {
+            log(`[Lists] ${displayName(server)} resent "${body.slice(0, 40)}", already applied`);
+            return true;
+        }
+        recentListReplies.set(body, t);
+    }
+    if (kind === "lerr") {
+        const op = /^[0-9a-f]{8}$/.test(scope) ? takeListOp(scope, null) : null;
+        listOpFailed(scope, op, tok.slice(3).join(" ") || "refused");
+        return true;
+    }
+    if (!scopes.has(scope)) {
+        log(`[Lists] ${displayName(server)} sent lists for scope ${scope}, which isn't one of our chats.`);
+        return true;
+    }
+    pinScopeServer(scope, server);
+    const d = scopeData(scope);
+    const me = myNodeNum;
+    const listId = Number(tok[2]);
+    const list = d.lists[listId];
+    const now = Date.now();
+
+    switch (kind) {
+        case "lnew": {
+            const op = takeListOp(scope, "new");
+            d.lists[listId] = { id: listId, owner: me, mode: op?.mode || "open", rev: 0, count: 0,
+                title: op?.title || "(untitled)", items: [], fetchedAt: now };
+            log(`[Lists] Made list ${listId} "${d.lists[listId].title}" in ${chatTitle(scopes.get(scope).chatKey)}`);
+            if (openList?.scope === scope && openList.id === null) {
+                showListView(openList.chatKey, scope, listId, { replace: true });
+                setListStatus("✓ List made.");
+            }
+            break;
+        }
+        case "lists": {
+            if (!listIndexIncoming.has(scope)) listIndexIncoming.set(scope, new Map());
+            const incoming = listIndexIncoming.get(scope);
+            for (let i = 2; i + 5 < tok.length; i += 6) {
+                const entry = { id: Number(tok[i]), owner: parseInt(tok[i + 1], 16), mode: tok[i + 2],
+                    rev: Number(tok[i + 3]), count: Number(tok[i + 4]) };
+                incoming.set(entry.id, decryptListText(scope, entry.owner, 0, "T", tok[i + 5])
+                    .then((title) => ({ ...entry, title })));
+            }
+            break;
+        }
+        case "ldone": {
+            const incoming = listIndexIncoming.get(scope) || new Map();
+            listIndexIncoming.delete(scope);
+            Promise.all(incoming.values()).then((entries) => {
+                const old = d.lists;
+                d.lists = {};
+                for (const e of entries) {
+                    const had = old[e.id];
+                    d.lists[e.id] = { ...e, items: had?.items || [], fetchedAt: had && had.rev === e.rev ? had.fetchedAt : 0 };
+                }
+                d.listedAt = Date.now();
+                saveLists();
+                log(`[Lists] ${entries.length} list(s) in ${chatTitle(scopes.get(scope).chatKey)}` +
+                    (Number(tok[2]) < Number(tok[3]) ? ` (newest ${tok[2]} of ${tok[3]})` : ""));
+                refreshListsMenu();
+                if (openList?.scope === scope) renderListView();
+            });
+            break;
+        }
+        case "lhead": {
+            const head = { owner: parseInt(tok[3], 16), mode: tok[4], rev: Number(tok[5]) };
+            listItemsIncoming.set(`${scope}:${listId}`, {
+                head: decryptListText(scope, head.owner, 0, "T", tok[6] || "").then((title) => ({ ...head, title })),
+                items: new Map(),
+            });
+            break;
+        }
+        case "li": {
+            const k = `${scope}:${listId}`;
+            if (!listItemsIncoming.has(k)) listItemsIncoming.set(k, { head: null, items: new Map() });
+            const acc = listItemsIncoming.get(k);
+            for (let i = 3; i + 4 < tok.length; i += 5) {
+                const item = { id: Number(tok[i]), author: parseInt(tok[i + 1], 16), time: Number(tok[i + 3]) };
+                item.editor = tok[i + 2] === "=" ? item.author : parseInt(tok[i + 2], 16);
+                acc.items.set(item.id, decryptListText(scope, item.editor, listId, "I", tok[i + 4])
+                    .then((text) => ({ ...item, text })));
+            }
+            break;
+        }
+        case "lmore":
+            // That reply was full: ask for the rest once our ack for this part has gone out.
+            queueListCommand(scope, `/lget ${scope} ${listId} ${tok[3]}`, null, 3000);
+            break;
+        case "lend": {
+            const k = `${scope}:${listId}`;
+            const acc = listItemsIncoming.get(k) || { head: null, items: new Map() };
+            listItemsIncoming.delete(k);
+            Promise.all([acc.head, Promise.all(acc.items.values())]).then(([head, items]) => {
+                const l = d.lists[listId] || (d.lists[listId] = { id: listId, owner: 0, mode: "open", title: "📋 List" });
+                if (head) Object.assign(l, head);
+                l.items = items.sort((a, b) => a.id - b.id);
+                l.count = l.items.length;
+                l.rev = Number(tok[3]);
+                l.fetchedAt = Date.now();
+                saveLists();
+                log(`[Lists] "${l.title}": ${l.count} item(s)`);
+                refreshListsMenu();
+                if (openList?.scope === scope && openList.id === listId) renderListView();
+            });
+            break;
+        }
+        case "lgone":
+            delete d.lists[listId];
+            saveLists();
+            refreshListsMenu();
+            if (openList?.scope === scope && openList.id === listId) {
+                setListStatus("This list has been deleted.", true);
+                renderListView();
+            }
+            break;
+        case "ladded": {
+            const op = takeListOp(scope, "add");
+            if (list && op) {
+                list.items.push({ id: Number(tok[3]), author: me, editor: me, time: Math.floor(now / 1000), text: op.text });
+                list.count = list.items.length;
+                noteListRev(scope, list, Number(tok[4]));
+            }
+            break;
+        }
+        case "ledited": {
+            const op = takeListOp(scope, "edit");
+            const item = list?.items.find((x) => x.id === Number(tok[3]));
+            if (item && op) Object.assign(item, { text: op.text, editor: me, time: Math.floor(now / 1000) });
+            if (list) noteListRev(scope, list, Number(tok[4]));
+            break;
+        }
+        case "ldeleted": {
+            takeListOp(scope, "del");
+            if (list) {
+                list.items = list.items.filter((x) => x.id !== Number(tok[3]));
+                list.count = list.items.length;
+                noteListRev(scope, list, Number(tok[4]));
+            }
+            break;
+        }
+        case "lset": {
+            const op = takeListOp(scope, "set");
+            if (list) {
+                list.mode = tok[3];
+                if (op?.title) list.title = op.title;
+                noteListRev(scope, list, Number(tok[4]));
+            }
+            if (openList?.scope === scope && openList.id === listId) setListStatus("✓ Settings saved.");
+            break;
+        }
+        case "ldropped":
+            takeListOp(scope, "drop");
+            delete d.lists[listId];
+            log(`[Lists] Deleted list ${listId}.`);
+            if (openList?.scope === scope && openList.id === listId) openChat(openList.chatKey, { push: false });
+            break;
+    }
+    saveLists();
+    refreshListsMenu();
+    if (openList?.scope === scope) renderListView();
+    return true;
+}
+
+// ----- Lists menu (in room and channel chats) -----
+
+function listsMenuItems(chatKey) {
+    const scope = knownScope(chatKey);
+    if (!scope) {
+        const ch = chatKey?.startsWith("ch:") ? channels.get(Number(chatKey.slice(3))) : null;
+        if (chatKey?.startsWith("ch:") && ch?.psk === undefined) {
+            return [{ label: "Connect to the radio once, so the app learns this channel's key.", disabled: true }];
+        }
+        chatScope(chatKey).then(refreshListsMenu);
+        return [{ label: "Working out this chat's lists…", disabled: true }];
+    }
+    const d = listStore[scope];
+    const lists = Object.values(d?.lists || {}).sort((a, b) => a.title.localeCompare(b.title));
+    const items = lists.map((l) => ({ label: `📋 ${l.title} (${l.count ?? l.items.length})`, action: () => showListView(chatKey, scope, l.id) }));
+    if (!lists.length) items.push({ label: d?.listedAt ? "No lists here yet." : "Checking for lists…", disabled: true });
+    items.push({ label: "＋ New list", action: () => showListView(chatKey, scope, null) });
+    items.push({ label: "↻ Reload lists", action: () => queueListsFetch(scope, 0, true) });
+    if (ready && Date.now() - (d?.listedAt || 0) > LISTS_REFETCH_MS) queueListsFetch(scope);
+    return items;
+}
+
+const LISTS_MENU = { label: "Lists", items: () => listsMenuItems(openChatKey) };
+const listsMenuEl = buildMenu(LISTS_MENU, "lists");
+
+// If the Lists menu is showing, redraw it (new lists arrived).
+function refreshListsMenu() {
+    if (openMenu === listsMenuEl) fillMenu(LISTS_MENU, listsMenuEl.querySelector(".menu-list"));
+}
+
+// ----- List view -----
+
+function setListStatus(text, isError = false) {
+    listStatusEl.textContent = text;
+    listStatusEl.classList.toggle("error", isError);
+}
+
+function showListView(chatKey, scope, id, { push = true, replace = false } = {}) {
+    openChatKey = chatKey;
+    openList = { chatKey, scope, id };
+    listSettingsOpen = id === null;
+    switchTab("chats");
+    chatListView.hidden = true;
+    chatView.hidden = true;
+    listView.hidden = false;
+    setListStatus("");
+    const state = { chat: chatKey, list: { scope, id } };
+    if (replace) history.replaceState(state, "");
+    else if (push) history.pushState(state, "");
+    if (id === null) {
+        listSetTitle.value = "";
+        listSetMode.value = "open";
+    } else {
+        const list = listStore[scope]?.lists[id];
+        if (ready && Date.now() - (list?.fetchedAt || 0) > LIST_REFETCH_MS) queueListFetch(scope, id);
+    }
+    renderListView();
+    if (id === null) listSetTitle.focus();
+}
+
+function hideListView() {
+    openList = null;
+    listSettingsOpen = false;
+    listView.hidden = true;
+}
+
+function renderListView() {
+    if (!openList) return;
+    const { chatKey, scope, id } = openList;
+    const me = myNodeNum;
+    const isNew = id === null;
+    const list = isNew ? null : listStore[scope]?.lists[id];
+    const isOwner = !!list && list.owner === me;
+
+    $("list-title").textContent = isNew ? "New list" : `📋 ${list?.title || "List"}`;
+    $("list-subtitle").textContent = isNew ? `in ${chatTitle(chatKey)}`
+        : list ? `${LIST_MODES[list.mode] || list.mode} · by ${list.owner === me ? "you" : displayName(list.owner)} · ` +
+            `${list.items.length} item(s) · in ${chatTitle(chatKey)}`
+        : `Loading… · in ${chatTitle(chatKey)}`;
+    $("list-settings-btn").hidden = !isOwner;
+    $("list-refresh").hidden = isNew;
+    $("list-refresh").disabled = !ready;
+
+    listSettingsForm.hidden = !(isNew || (isOwner && listSettingsOpen));
+    $("list-set-save").textContent = isNew ? "Create" : "Save";
+    $("list-set-delete").hidden = isNew;
+    $("list-set-save").disabled = !ready;
+    renderListSettingsBytes();
+
+    listItemsEl.hidden = isNew;
+    $("list-add-form").hidden = isNew;
+    $("list-add-bytes").hidden = isNew;
+    if (isNew) return;
+
+    const items = list?.items || [];
+    const ops = pendingListOps(scope, id);
+    const canAdd = !!list && (isOwner || list.mode === "open");
+    const canChange = (item) => isOwner || (item.author === me && list.mode !== "locked");
+    const rows = items.map((item) => {
+        const edit = ops.findLast((o) => o.kind === "edit" && o.itemId === item.id);
+        const del = ops.some((o) => o.kind === "del" && o.itemId === item.id);
+        const li = el("li", edit || del ? "row list-item pending" : "row list-item");
+        const main = el("div", "row-main");
+        main.appendChild(el("div", "row-title", listItemText(edit ? edit.text : item.text)));
+        let sub = `${item.author === me ? "you" : displayName(item.author)} · ${clockTime(item.time * 1000)}`;
+        if (item.editor !== item.author) sub += ` · edited by ${item.editor === me ? "you" : displayName(item.editor)}`;
+        if (edit) sub += " · saving…";
+        if (del) sub += " · deleting…";
+        main.appendChild(el("div", "row-sub", sub));
+        li.appendChild(main);
+        if (canChange(item) && !del) {
+            const side = el("div", "row-side");
+            const editBtn = el("button", "icon-btn", "✎");
+            editBtn.type = "button";
+            editBtn.title = "Edit";
+            editBtn.disabled = !ready;
+            editBtn.addEventListener("click", () => editListItem(item));
+            const delBtn = el("button", "icon-btn", "✕");
+            delBtn.type = "button";
+            delBtn.title = "Delete";
+            delBtn.disabled = !ready;
+            delBtn.addEventListener("click", () => deleteListItem(item));
+            side.append(editBtn, delBtn);
+            li.appendChild(side);
+        }
+        return li;
+    });
+    for (const o of ops) {
+        if (o.kind !== "add") continue;
+        const li = el("li", "row list-item pending");
+        const main = el("div", "row-main");
+        main.append(el("div", "row-title", listItemText(o.text)), el("div", "row-sub", "you · adding…"));
+        li.appendChild(main);
+        rows.push(li);
+    }
+    listItemsEl.replaceChildren(...rows);
+
+    listAddInput.disabled = !ready || !canAdd;
+    listAddInput.placeholder = !list ? "Loading the list…" : !canAdd ? "Only the list owner can add items"
+        : ready ? "Add an item" : "Connect to add items";
+    renderListAddBytes();
+}
+
+function renderListAddBytes() {
+    const bytes = utf8Len(listAddInput.value.trim());
+    const out = $("list-add-bytes");
+    out.textContent = bytes ? `${bytes} / ${LIST_ITEM_MAX_BYTES} bytes` : "";
+    out.classList.toggle("over", bytes > LIST_ITEM_MAX_BYTES);
+    listAddBtn.disabled = listAddInput.disabled || bytes === 0 || bytes > LIST_ITEM_MAX_BYTES;
+}
+
+function renderListSettingsBytes() {
+    const bytes = utf8Len(listSetTitle.value.trim());
+    const out = $("list-set-bytes");
+    out.textContent = bytes ? `${bytes} / ${LIST_TITLE_MAX_BYTES} bytes` : "";
+    out.classList.toggle("over", bytes > LIST_TITLE_MAX_BYTES);
+}
+
+listAddInput.addEventListener("input", renderListAddBytes);
+listSetTitle.addEventListener("input", renderListSettingsBytes);
+
+$("list-add-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!openList || openList.id === null || !ready) return;
+    const text = listAddInput.value.trim();
+    if (!text || utf8Len(text) > LIST_ITEM_MAX_BYTES) return;
+    const { scope, id } = openList;
+    const payload = await encryptListText(scope, id, "I", text);
+    if (!queueListCommand(scope, `/ladd ${scope} ${id} ${payload}`, { kind: "add", listId: id, text })) return;
+    listAddInput.value = "";
+    setListStatus("");
+    renderListView();
+});
+
+async function editListItem(item) {
+    if (!openList || !ready) return;
+    const { scope, id } = openList;
+    const shown = listItemText(item.text);
+    const rest = item.text.slice(shown.length); // typed fields, kept as they are
+    const answer = prompt("Edit item", shown);
+    if (answer === null) return;
+    const text = answer.trim() + rest;
+    if (!answer.trim() || text === item.text) return;
+    if (utf8Len(text) > LIST_ITEM_MAX_BYTES) {
+        setListStatus(`Items are limited to ${LIST_ITEM_MAX_BYTES} bytes.`, true);
+        return;
+    }
+    const payload = await encryptListText(scope, id, "I", text);
+    queueListCommand(scope, `/ledit ${scope} ${item.id} ${payload}`, { kind: "edit", listId: id, itemId: item.id, text });
+    setListStatus("");
+    renderListView();
+}
+
+function deleteListItem(item) {
+    if (!openList || !ready) return;
+    if (!confirm(`Delete "${listItemText(item.text)}"?`)) return;
+    const { scope, id } = openList;
+    queueListCommand(scope, `/ldel ${scope} ${item.id}`, { kind: "del", listId: id, itemId: item.id });
+    setListStatus("");
+    renderListView();
+}
+
+listSettingsForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!openList || !ready) return;
+    const { scope, id } = openList;
+    const title = listSetTitle.value.trim();
+    const mode = listSetMode.value;
+    if (!title) {
+        setListStatus("Give the list a title.", true);
+        return;
+    }
+    if (utf8Len(title) > LIST_TITLE_MAX_BYTES) {
+        setListStatus(`Titles are limited to ${LIST_TITLE_MAX_BYTES} bytes.`, true);
+        return;
+    }
+    const payload = await encryptListText(scope, 0, "T", title);
+    if (id === null) {
+        if (queueListCommand(scope, `/lnew ${scope} ${mode} ${payload}`, { kind: "new", listId: null, title, mode })) {
+            setListStatus("Making the list…");
+        }
+        return;
+    }
+    const list = listStore[scope]?.lists[id];
+    const newTitle = !list || list.title !== title;
+    const text = newTitle ? `/lset ${scope} ${id} ${mode} ${payload}` : `/lset ${scope} ${id} ${mode}`;
+    queueListCommand(scope, text, { kind: "set", listId: id, mode, title: newTitle ? title : undefined });
+    listSettingsOpen = false;
+    setListStatus("Saving settings…");
+    renderListView();
+});
+
+$("list-settings-btn").addEventListener("click", () => {
+    if (!openList) return;
+    listSettingsOpen = !listSettingsOpen;
+    const list = listStore[openList.scope]?.lists[openList.id];
+    if (listSettingsOpen && list) {
+        listSetTitle.value = list.title;
+        listSetMode.value = list.mode;
+    }
+    renderListView();
+});
+
+$("list-set-cancel").addEventListener("click", () => {
+    if (!openList) return;
+    if (openList.id === null) $("list-back").click();
+    else {
+        listSettingsOpen = false;
+        renderListView();
+    }
+});
+
+$("list-set-delete").addEventListener("click", () => {
+    if (!openList || openList.id === null || !ready) return;
+    const { scope, id } = openList;
+    const list = listStore[scope]?.lists[id];
+    if (!confirm(`Delete the list "${list?.title || id}" and everything in it, for everyone?`)) return;
+    queueListCommand(scope, `/ldrop ${scope} ${id}`, { kind: "drop", listId: id });
+    setListStatus("Deleting the list…");
+});
+
+$("list-refresh").addEventListener("click", () => {
+    if (!openList || openList.id === null || !ready) return;
+    queueListFetch(openList.scope, openList.id);
+    setListStatus("Reloading…");
+});
+
+$("list-back").addEventListener("click", () => {
+    if (!openList) return;
+    if (history.state?.list) history.back();
+    else openChat(openList.chatKey, { push: false });
+});
 
 // ---------- Nodes ----------
 
@@ -1880,7 +2584,9 @@ function handleFromRadio(msg) {
         case "channel": {
             const ch = v.value;
             if (ch.role === 0) channels.delete(ch.index); // disabled
-            else channels.set(ch.index, { index: ch.index, role: ch.role, name: ch.settings?.name || "" });
+            // The PSK (base64, "" for none) gives the channel's shared-list scope and key.
+            else channels.set(ch.index, { index: ch.index, role: ch.role, name: ch.settings?.name || "",
+                psk: bytesToB64(ch.settings?.psk || new Uint8Array()) });
             break;
         }
 
@@ -2202,7 +2908,8 @@ $("chat-back").addEventListener("click", () => {
     else closeChat();
 });
 window.addEventListener("popstate", (e) => {
-    if (e.state?.chat) openChat(e.state.chat, { push: false });
+    if (e.state?.list) showListView(e.state.chat, e.state.list.scope, e.state.list.id, { push: false });
+    else if (e.state?.chat) openChat(e.state.chat, { push: false });
     else if (openChatKey) closeChat();
 });
 history.replaceState(null, "");

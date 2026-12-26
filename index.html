@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.9.7">
+    <meta name="version" content="1.9.8">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -37,7 +37,7 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.9.7</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.9.8</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
@@ -76,6 +76,44 @@
                         <button id="send-btn" type="submit" disabled>Send</button>
                     </form>
                     <div id="byte-count" class="hint"></div>
+                </div>
+
+                <!-- One shared list (from a room's or channel's Lists menu), or the new-list form -->
+                <div id="list-view" hidden>
+                    <div class="chat-header">
+                        <button id="list-back" class="icon-btn" aria-label="Back to the chat">&#8592;</button>
+                        <div class="chat-title">
+                            <div id="list-title"></div>
+                            <div id="list-subtitle" class="sub"></div>
+                        </div>
+                        <button id="list-settings-btn" class="icon-btn" type="button" aria-label="List settings" title="List settings" hidden>&#9881;</button>
+                        <button id="list-refresh" class="icon-btn" type="button" aria-label="Reload this list" title="Reload this list">&#8635;</button>
+                    </div>
+                    <form id="list-settings" class="node-form list-settings" autocomplete="off" hidden>
+                        <label>Title
+                            <input type="text" id="list-set-title" placeholder="e.g. Groceries">
+                        </label>
+                        <label>Who can add items
+                            <select id="list-set-mode">
+                                <option value="open">Everyone (each person edits their own items)</option>
+                                <option value="owner">Only me (others can still edit or delete their own items)</option>
+                                <option value="locked">Only me, and nobody else can change anything</option>
+                            </select>
+                        </label>
+                        <div class="buttons">
+                            <button type="submit" id="list-set-save" class="btn primary">Save</button>
+                            <button type="button" id="list-set-cancel" class="btn">Cancel</button>
+                            <button type="button" id="list-set-delete" class="btn danger">Delete list</button>
+                        </div>
+                        <div id="list-set-bytes" class="hint"></div>
+                    </form>
+                    <div id="list-status" class="key-status" role="status"></div>
+                    <ul id="list-items" class="list"></ul>
+                    <form id="list-add-form" autocomplete="off">
+                        <input type="text" id="list-add-input" placeholder="Add an item" enterkeyhint="done">
+                        <button id="list-add-btn" type="submit" disabled>Add</button>
+                    </form>
+                    <div id="list-add-bytes" class="hint"></div>
                 </div>
             </section>
 
