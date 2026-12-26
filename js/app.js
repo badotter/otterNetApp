@@ -68,7 +68,11 @@
 // "deleting" at once; the Lists menu says when it was last updated. Understands the Pico
 // 1.2.16 replies that pack several lines into one part, joined by " ~ ".
 
-const APP_VERSION = "1.0.10";
+// 1.0.11: less radio traffic. New posts and DMs are pushed to us, so going back to a room or
+// the server chat only checks for missed ones every 5 minutes (was 15 s / 60 s). Opening the
+// Lists menu reloads the index after 2 minutes (was 1), and only if the menu stays open.
+
+const APP_VERSION = "1.0.11";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -91,7 +95,7 @@ const DM_MAX_TEXT_BYTES = 180;
 // Private room posts: plaintext limit (keeps a full post inside one server reply part).
 const ROOM_MAX_TEXT_BYTES = 96;
 // Opening a room asks the server for new posts unless it did so this recently.
-const ROOM_REFETCH_MS = 15 * 1000;
+const ROOM_REFETCH_MS = 5 * 60 * 1000;
 // New posts are pushed by the server; while a room is open (and the page is showing) the app
 // still checks this often, in case a push was lost.
 const ROOM_SAFETY_POLL_MS = 15 * 60 * 1000;
@@ -729,7 +733,7 @@ function sendHiddenText(to, text, tag) {
 // ---------- otterNet DMs (store and forward through a server) ----------
 
 const lastInboxCheck = new Map(); // server num -> ms
-const INBOX_RECHECK_MS = 60 * 1000; // opening the server chat checks again after this long
+const INBOX_RECHECK_MS = 5 * 60 * 1000; // opening the server chat checks again after this long
 
 // otterNet servers that have sent us a reply this session: server num -> ms. A server that
 // answers is on; one we only heard of may have been switched off since.
@@ -1283,7 +1287,8 @@ const LIST_TITLE_MAX_BYTES = 64;
 const LIST_ITEM_MAX_BYTES = 84;
 const LIST_REFETCH_MS = 60 * 1000;   // opening a list reloads it unless it did so this recently
 const LISTS_WAIT_MS = 100 * 1000;    // how long the menu says "Reloading" (the server's 3 tries take 90 s)
-const LISTS_REFETCH_MS = 60 * 1000;  // opening the Lists menu reloads the index after this long
+const LISTS_MENU_WAIT_MS = 2000;     // ...if the menu is still open then (not just passing through it)
+const LISTS_REFETCH_MS = 2 * 60 * 1000;  // opening the Lists menu reloads the index after this long
 // A change with no answer by then has failed. Shorter than SERVER_BATCH_WAIT_MS, so the next
 // change is never sent while this one could still be matched to its reply.
 const LIST_REPLY_TIMEOUT_MS = 55 * 1000;
@@ -1436,10 +1441,14 @@ function queueListCommand(scope, text, op = null, delayMs = 0) {
     return true;
 }
 
-function queueListsFetch(scope, delayMs = 0, force = false) {
+// `whileMenuOpen`: only worth sending if the Lists menu is still open when its turn comes.
+function queueListsFetch(scope, delayMs = 0, force = false, whileMenuOpen = false) {
     if (!force && Date.now() - (listsAskedAt.get(scope) || 0) < 30 * 1000) return;
     listsAskedAt.set(scope, Date.now());
     queueListCommand(scope, `/lists ${scope}`, null, delayMs);
+    const e = listOutbox.find((x) => x.text === `/lists ${scope}`);
+    if (e && !whileMenuOpen) e.whileMenuOpen = false;
+    else if (e && e.whileMenuOpen === undefined) e.whileMenuOpen = true;
 }
 
 function queueListFetch(scope, id, delayMs = 0) {
@@ -1466,6 +1475,11 @@ setInterval(() => {
     if (!ready) return;
     // A queued reload of a list that's no longer open can wait until it's opened again.
     for (let k = listOutbox.length - 1; k >= 0; k--) {
+        if (listOutbox[k].whileMenuOpen && openMenu !== listsMenuEl) {
+            listsAskedAt.delete(listOutbox[k].scope); // ask next time the menu opens
+            listOutbox.splice(k, 1);
+            continue;
+        }
         const m = /^\/lget (\S+) (\d+)$/.exec(listOutbox[k].text);
         if (!m || (openList?.scope === m[1] && openList.id === Number(m[2]))) continue;
         const l = listStore[m[1]]?.lists[m[2]];
@@ -1765,7 +1779,7 @@ function listsMenuItems(chatKey) {
             action: () => showListView(chatKey, scope, l.id) }));
     if (!lists.length) items.push({ label: d?.listedAt ? "No lists here yet." : "Checking for lists…", disabled: true });
     items.push({ label: "＋ New list", action: () => showListView(chatKey, scope, null) });
-    if (ready && Date.now() - (d?.listedAt || 0) > LISTS_REFETCH_MS) queueListsFetch(scope);
+    if (ready && Date.now() - (d?.listedAt || 0) > LISTS_REFETCH_MS) queueListsFetch(scope, LISTS_MENU_WAIT_MS, false, true);
     const asked = listsAskedAt.get(scope) || 0;
     if (ready && asked > (d?.listedAt || 0) && Date.now() - asked < LISTS_WAIT_MS) {
         items.push({ label: "↻ Reloading… can take a minute", disabled: true });
