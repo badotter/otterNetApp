@@ -602,6 +602,23 @@ h1 .version {
     position: relative;
 }
 
+.vote-count .delegated {
+    margin-left: 6px;
+    font-size: 0.8em;
+    color: #aaa;
+}
+
+#vote-delegate:empty,
+#vote-delegate-note:empty {
+    display: none;
+}
+
+#vote-delegate-rows select {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+}
+
 .vote-label {
     min-width: 0;
     overflow-wrap: anywhere;
@@ -774,6 +791,13 @@ canvas.qr {
 .icon-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+}
+
+#vote-score {
+    margin-bottom: 10px;
+    font-size: 1.1em;
+    font-weight: bold;
+    color: #03dac6;
 }
 
 #vote-answers.waiting {

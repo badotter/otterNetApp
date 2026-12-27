@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.0.14">
+    <meta name="version" content="1.0.17">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -37,7 +37,7 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.0.14</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.0.17</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
@@ -153,8 +153,17 @@
                         <div id="vote-bytes" class="hint"></div>
                     </form>
                     <div id="vote-status" class="key-status" role="status"></div>
+                    <!-- "My delegates": who votes for you, by topic -->
+                    <div id="vote-delegates" class="node-form list-settings" hidden>
+                        <p class="hint">When you don't vote yourself, your delegate's vote counts for you too, in every room and channel you're both in. Your own vote always comes first, and you can see how your delegates voted.</p>
+                        <div id="vote-delegate-rows"></div>
+                        <p id="vote-delegate-note" class="hint"></p>
+                        <p id="vote-delegate-age" class="hint"></p>
+                    </div>
                     <div id="vote-body">
                         <div id="vote-question"></div>
+                        <div id="vote-score"></div>
+                        <p id="vote-delegate" class="hint"></p>
                         <div id="vote-answers"></div>
                         <p id="vote-summary" class="hint"></p>
                         <p id="vote-age" class="hint"></p>

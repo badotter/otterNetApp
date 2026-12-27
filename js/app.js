@@ -81,7 +81,17 @@
 // 1.0.14: buttons that send a request are grayed out until its reply comes back (or it times
 // out). Making a list or a question goes back to the Lists or Vote menu, with the new one in it.
 
-const APP_VERSION = "1.0.14";
+// 1.0.15: a question shows its number of votes at the top, and for a -2 to +2 one the score: all
+// the votes added up.
+
+// 1.0.16: delegates. "My delegates" in the Vote menu sets who votes for you, by topic, out of the
+// people you've given a private name. Questions show delegated votes apart, and how your own
+// delegate voted. Needs Pico 1.2.26.
+
+// 1.0.17: delegates are set once and count in every room and channel you share with them. A topic
+// with the same name is the same topic everywhere. Needs Pico 1.2.27.
+
+const APP_VERSION = "1.0.17";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -2167,8 +2177,9 @@ $("list-back").addEventListener("click", () => {
 // Protocol: docs/protocol_spec.md, "Votes". Every room and channel has a "Vote" menu next to
 // "Lists". Questions, options and topic names are encrypted like lists and never change once
 // asked, so each is downloaded once; after that a reload only brings the totals. The votes
-// themselves are plain numbers, so the server can count them. It sends out totals and your own
-// vote, never who voted what. Commands share the lists' queue (listOutbox, listPending).
+// themselves are plain numbers, so the server can count them. It sends out totals, your own vote
+// and your own delegate's, never who else voted what. Commands share the lists' queue
+// (listOutbox, listPending).
 
 const VOTE_TEXT_MAX_BYTES = 92;  // question and options together
 const VOTE_TOPIC_MAX_BYTES = 32;
@@ -2177,15 +2188,23 @@ const VOTES_REFETCH_MS = 2 * 60 * 1000; // opening the menu or a question reload
 const VOTE_SCALE = [[2, "Strongly for"], [1, "For"], [0, "Neutral"], [-1, "Against"], [-2, "Strongly against"]];
 const VOTE_KINDS = { s: "-2 to +2", b: "true / false", c: "multiple choice" };
 
-// Cache, saved in this browser: { "<scope>": { listedAt, topics: { "<id>": { id, creator, name } },
-// qs: { "<id>": { id, owner, topic, kind, slots, time (s), text, options, open, counts, mine } } } }
-// `counts` go from the lowest value to the highest; `mine` is null if we haven't voted.
+// Cache, saved in this browser: { "<scope>": { listedAt, topics: { "<id>": { id, creator, name, tag } },
+// stale (reload when next shown),
+// qs: { "<id>": { id, owner, topic, kind, slots, time (s), text, options, open, counts, delegated,
+// mine, theirs } } } }
+// `counts` (people's own votes) and `delegated` (cast by delegates) go from the lowest value to the
+// highest; `mine` is null if we haven't voted; `theirs` is our delegate's vote on this question:
+// { value (null = none), by (node num, only if that isn't our delegate now) }, null = no delegate.
 const voteStore = store.get("votes", {});
 const saveVotes = () => store.set("votes", voteStore);
-const voteIncoming = new Map();  // scope -> { topics, qs, totals } from the reply being received
+// Who votes for us, the same in every chat: { "<server num>": { "<topic tag, 0 = everything>": node num } }
+const voteDelegates = store.get("voteDelegates", {});
+const saveDelegates = () => store.set("voteDelegates", voteDelegates);
+const voteTagsSent = new Set();  // "<scope>:<topic id>" whose missing tag we've sent
+const voteIncoming = new Map();  // scope -> { topics, qs, totals, delegates, untagged } from the reply being received
 const votesAskedAt = new Map();  // scope -> ms we last asked for "/votes"
 
-let openVote = null;             // { chatKey, scope, id } (id null = the new-question form)
+let openVote = null;             // { chatKey, scope, id } (id null = the new-question form, "delegates" = My delegates)
 
 const voteView = $("vote-view");
 const voteForm = $("vote-form");
@@ -2202,8 +2221,43 @@ function voteData(scope) {
 }
 
 const voteSlots = (kind, options) => (kind === "s" ? 5 : kind === "b" ? 2 : options);
-const voteTotal = (q) => (q.counts || []).reduce((a, b) => a + b, 0);
+// Votes per answer, delegated ones included; and all of them together.
+const voteCounts = (q) => (q.counts || []).map((n, i) => n + (q.delegated?.[i] || 0));
+const voteTotal = (q) => voteCounts(q).reduce((a, b) => a + b, 0);
+const voteDelegatedTotal = (q) => (q.delegated || []).reduce((a, b) => a + b, 0);
+// Who votes for us on this topic: its own delegate, or else the one for everything.
+const myDelegates = (scope) => voteDelegates[scopeServer(scope)] || {};
+const voteDelegateFor = (scope, topic) => myDelegates(scope)[voteStore[scope]?.topics[topic]?.tag] || myDelegates(scope)[0] || null;
+const votesOld = (scope) => !!voteStore[scope]?.stale || Date.now() - (voteStore[scope]?.listedAt || 0) > VOTES_REFETCH_MS;
 const voteTopicName = (scope, id) => (id ? voteStore[scope]?.topics[id]?.name || "…" : "General");
+
+// A topic's tag: 8 hex characters worked out from its name, so that the server (which can't read
+// the name) can tell it's the same topic in another chat. Capitals and extra spaces don't matter.
+async function voteTopicTag(name) {
+    const plain = name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`otterNet topic:${plain}`)));
+    const tag = [...hash.slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return tag === "00000000" ? "00000001" : tag; // 0 means everything
+}
+
+// Adds the tag to a topic whose name we can read.
+async function tagTopic(t) {
+    if (t.name && !t.tag && !t.name.startsWith("🔒 (can't read")) t.tag = await voteTopicTag(t.name);
+    return t;
+}
+
+// Topics saved by an older version have none yet.
+if (globalThis.crypto?.subtle) {
+    for (const d of Object.values(voteStore)) for (const t of Object.values(d.topics || {})) tagTopic(t).then(saveVotes);
+}
+
+// Sends the server the tags it's missing, for topics made before there were tags.
+function sendTopicTags(scope, ids) {
+    const topics = ids.map((id) => voteStore[scope].topics[id]).filter((t) => t?.tag && !voteTagsSent.has(`${scope}:${t.id}`));
+    if (!topics.length) return;
+    for (const t of topics) voteTagsSent.add(`${scope}:${t.id}`);
+    queueVoteChange(scope, `/vtag ${scope} ${topics.map((t) => `${t.id} ${t.tag}`).join(" ")}`, { kind: "vtag" });
+}
 
 // A question's answers in the order shown: [{ value, slot (index in counts), label }].
 function voteAnswers(q) {
@@ -2253,7 +2307,7 @@ function takeVoteOp(scope, match) {
 }
 
 const VOTE_OP_NAMES = { vtopic: "Making the topic", vnew: "Asking the question", vote: "Voting",
-    vclose: "Closing the question", vdrop: "Deleting the question" };
+    vdeleg: "Saving your delegate", vtag: "Updating the topics", vclose: "Closing the question", vdrop: "Deleting the question" };
 
 function voteOpFailed(scope, op, why) {
     const what = op ? VOTE_OP_NAMES[op.kind] : "A vote";
@@ -2275,12 +2329,12 @@ async function askQuestion(scope, { text, options, kind, topic }) {
 
 // ----- Replies -----
 
-const VOTE_LINE_RE = /^#(vtopics|vqs|vts|vdone|vmore|vtopic|vnew|voted|vclosed|vdropped|verr) /;
+const VOTE_LINE_RE = /^#(vtopics|vqs|vts|vuntagged|vdelegs|vdeleg|vtagged|vdone|vmore|vtopic|vnew|voted|vclosed|vdropped|verr) /;
 
 // Vote lines from a server. Returns true if handled. Every one is harmless to apply twice, so a
 // resent reply (our ack was lost) needs no special care, except an "#vdone" without its totals.
 function handleVoteLine(server, body) {
-    if (/^#(vtopics|vqs|vts) /.test(body) && body.includes(" ~ ")) {
+    if (/^#(vtopics|vqs|vts|vuntagged|vdelegs) /.test(body) && body.includes(" ~ ")) {
         for (const line of body.split(" ~ ")) handleVoteLine(server, line);
         return true;
     }
@@ -2300,15 +2354,25 @@ function handleVoteLine(server, body) {
     pinScopeServer(scope, server);
     const d = voteData(scope);
     const id = Number(tok[2]);
-    const parseCounts = (s) => (s || "").split(",").map(Number);
-    if (!voteIncoming.has(scope)) voteIncoming.set(scope, { topics: new Map(), qs: new Map(), totals: new Map() });
+    // "<own votes>" or "<own votes>+<delegated votes>", each "<n>,<n>,..."
+    const parseCounts = (s) => {
+        const [counts, delegated] = (s || "").split("+").map((part) => part.split(",").map(Number));
+        return { counts, delegated: delegated || null };
+    };
+    // "<our vote>[@<our delegate's vote>[:<delegate, if not our delegate now>]]", votes "x" = none
+    const parseMine = (s) => {
+        const [votes, by] = (s || "x").split(":");
+        const [mine, theirs] = votes.split("@").map((v) => (v === "x" ? null : Number(v)));
+        return { mine, theirs: theirs === undefined ? null : { value: theirs, by: by ? parseInt(by, 16) : null } };
+    };
+    if (!voteIncoming.has(scope)) voteIncoming.set(scope, { topics: new Map(), qs: new Map(), totals: new Map(), delegates: {}, untagged: [] });
     const incoming = voteIncoming.get(scope);
 
     switch (kind) {
         case "vtopics":
             for (let i = 2; i + 2 < tok.length; i += 3) {
                 const t = { id: Number(tok[i]), creator: parseInt(tok[i + 1], 16) };
-                incoming.topics.set(t.id, decryptListText(scope, t.creator, 0, "P", tok[i + 2]).then((name) => ({ ...t, name })));
+                incoming.topics.set(t.id, decryptListText(scope, t.creator, 0, "P", tok[i + 2]).then((name) => tagTopic({ ...t, name })));
             }
             return true;
         case "vqs":
@@ -2323,9 +2387,14 @@ function handleVoteLine(server, body) {
             return true;
         case "vts":
             for (let i = 2; i + 3 < tok.length; i += 4) {
-                incoming.totals.set(Number(tok[i]), { open: tok[i + 1] === "o", counts: parseCounts(tok[i + 2]),
-                    mine: tok[i + 3] === "x" ? null : Number(tok[i + 3]) });
+                incoming.totals.set(Number(tok[i]), { open: tok[i + 1] === "o", ...parseCounts(tok[i + 2]), ...parseMine(tok[i + 3]) });
             }
+            return true;
+        case "vdelegs":
+            for (let i = 2; i + 1 < tok.length; i += 2) incoming.delegates[tok[i]] = parseInt(tok[i + 1], 16);
+            return true;
+        case "vuntagged":
+            incoming.untagged.push(...tok.slice(2).map(Number));
             return true;
         case "vmore":
         case "vdone": {
@@ -2339,7 +2408,13 @@ function handleVoteLine(server, body) {
             Promise.all([Promise.all(incoming.topics.values()), Promise.all(incoming.qs.values())]).then(([topics, qs]) => {
                 for (const t of topics) d.topics[t.id] = t;
                 for (const q of qs) d.qs[q.id] = { ...d.qs[q.id], ...q };
-                if (kind === "vdone") applyVoteTotals(scope, d, incoming.totals);
+                if (kind === "vdone") {
+                    voteDelegates[server] = incoming.delegates; // the last reply always has them all
+                    saveDelegates();
+                    delete d.stale;
+                    applyVoteTotals(scope, d, incoming.totals);
+                    sendTopicTags(scope, incoming.untagged);
+                }
                 saveVotes();
                 refreshVoteMenu();
                 if (openVote?.scope === scope) renderVoteView();
@@ -2349,7 +2424,7 @@ function handleVoteLine(server, body) {
         case "vtopic": {
             const op = takeVoteOp(scope, (o) => o.kind === "vtopic");
             if (op) {
-                d.topics[id] = { id, creator: myNodeNum, name: op.name };
+                d.topics[id] = { id, creator: myNodeNum, name: op.name, tag: op.tag };
                 askQuestion(scope, { ...op.then, topic: id });
             } else queueVotesFetch(scope, { delayMs: 3000, force: true }); // a late reply: get its name
             break;
@@ -2370,15 +2445,35 @@ function handleVoteLine(server, body) {
             break;
         }
         case "voted": {
-            const mine = tok[3] === "x" ? null : Number(tok[3]);
+            const { mine, theirs } = parseMine(tok[3]);
             const op = takeVoteOp(scope, (o) => o.kind === "vote" && o.id === id && o.value === mine);
-            if (d.qs[id]) Object.assign(d.qs[id], { mine, counts: parseCounts(tok[4]), countedAt: Date.now() });
+            if (d.qs[id]) Object.assign(d.qs[id], { mine, theirs, ...parseCounts(tok[4]), countedAt: Date.now() });
             if (op && openVote?.scope === scope && openVote.id === id) setVoteStatus(mine === null ? "✓ Vote taken back." : "✓ Vote counted.");
+            break;
+        }
+        case "vtagged":
+            takeVoteOp(scope, (o) => o.kind === "vtag");
+            d.stale = true; // delegates for these topics count from now on
+            votesAskedAt.delete(scope);
+            break;
+        case "vdeleg": {
+            const tag = tok[2];
+            const delegate = tok[3] === "x" ? null : parseInt(tok[3], 16);
+            const op = takeVoteOp(scope, (o) => o.kind === "vdeleg" && o.tag === tag && o.delegate === delegate);
+            const mine = (voteDelegates[server] ??= {});
+            if (delegate) mine[tag] = delegate;
+            else delete mine[tag];
+            saveDelegates();
+            // Totals and our delegate's votes have changed, in every chat: reload each when it's
+            // next shown, even if we asked just now.
+            for (const other of Object.values(voteStore)) other.stale = true;
+            votesAskedAt.clear();
+            if (op && openVote?.scope === scope && openVote.id === "delegates") setVoteStatus("✓ Saved.");
             break;
         }
         case "vclosed":
             takeVoteOp(scope, (o) => o.kind === "vclose" && o.id === id);
-            if (d.qs[id]) Object.assign(d.qs[id], { open: false, counts: parseCounts(tok[3]), countedAt: Date.now() });
+            if (d.qs[id]) Object.assign(d.qs[id], { open: false, ...parseCounts(tok[3]), countedAt: Date.now() });
             if (openVote?.scope === scope && openVote.id === id) setVoteStatus("✓ Voting closed.");
             break;
         case "vdropped":
@@ -2433,12 +2528,13 @@ function voteMenuItems(chatKey) {
         const topic = q.topic ? `${voteTopicName(scope, q.topic)}: ` : "";
         if (ops.some((o) => o.kind === "vdrop" && o.id === q.id)) return { label: `🗑 ${topic}${q.text}: deleting…`, disabled: true };
         const n = voteTotal(q);
-        return { label: `${q.open ? "🗳" : "🔒"} ${topic}${q.text} (${n} vote${n === 1 ? "" : "s"})${q.mine === null ? "" : " ✓"}`,
+        return { label: `${q.open ? "🗳" : "🔒"} ${topic}${q.text} (${n} vote${n === 1 ? "" : "s"})${q.mine !== null ? " ✓" : q.theirs?.value != null ? " 👥" : ""}`,
             action: () => showVoteView(chatKey, scope, q.id) };
     });
     if (!qs.length) items.push({ label: d?.listedAt ? "No questions here yet." : "Checking for questions…", disabled: true });
     items.push({ label: "＋ New question", action: () => showVoteView(chatKey, scope, null) });
-    if (ready && Date.now() - (d?.listedAt || 0) > VOTES_REFETCH_MS) {
+    items.push({ label: "👥 My delegates", action: () => showVoteView(chatKey, scope, "delegates") });
+    if (ready && votesOld(scope)) {
         queueVotesFetch(scope, { delayMs: LISTS_MENU_WAIT_MS, whileMenuOpen: true });
     }
     const asked = votesAskedAt.get(scope) || 0;
@@ -2496,6 +2592,7 @@ function showVoteView(chatKey, scope, id, { push = true, replace = false } = {})
             }));
         voteTopicSelect.value = "0";
     } else refreshOpenVote();
+    delegatesShown = "";
     renderVoteView();
     if (id === null) voteTextInput.focus();
 }
@@ -2509,20 +2606,27 @@ function renderVoteView() {
     if (!openVote) return;
     const { chatKey, scope, id } = openVote;
     const isNew = id === null;
-    const q = isNew ? null : voteStore[scope]?.qs[id];
+    const isDelegates = id === "delegates";
+    const q = isNew || isDelegates ? null : voteStore[scope]?.qs[id];
     const ops = pendingVoteOps(scope);
     const by = (num) => (num === myNodeNum ? "you" : displayName(num));
 
-    $("vote-title").textContent = isNew ? "New question" : q ? `${q.open ? "🗳" : "🔒"} ${voteTopicName(scope, q.topic)}` : "Question";
+    $("vote-title").textContent = isNew ? "New question" : isDelegates ? "👥 My delegates" : q ? `${q.open ? "🗳" : "🔒"} ${voteTopicName(scope, q.topic)}` : "Question";
     $("vote-subtitle").textContent = isNew ? `in ${chatTitle(chatKey)}`
         : q ? `${q.open ? "open" : "closed"} · ${VOTE_KINDS[q.kind] || ""} · asked by ${by(q.owner)}, ${clockTime(q.time * 1000)} · in ${chatTitle(chatKey)}`
-        : `in ${chatTitle(chatKey)}`;
+        : isDelegates ? "in all your rooms and channels" : `in ${chatTitle(chatKey)}`;
     $("vote-refresh").hidden = isNew;
     $("vote-refresh").disabled = !ready;
     voteForm.hidden = !isNew;
-    $("vote-body").hidden = isNew;
+    $("vote-delegates").hidden = !isDelegates;
+    $("vote-body").hidden = isNew || isDelegates;
     if (isNew) {
         renderVoteForm();
+        return;
+    }
+    if (isDelegates) {
+        renderDelegates();
+        renderVoteAge();
         return;
     }
     $("vote-question").textContent = q ? q.text : "This question isn't on the server any more.";
@@ -2531,7 +2635,8 @@ function renderVoteView() {
     const total = q ? voteTotal(q) : 0;
     $("vote-answers").classList.toggle("waiting", mineOps.length > 0);
     $("vote-answers").replaceChildren(...(q ? voteAnswers(q) : []).map((a) => {
-        const n = q.counts?.[a.slot] || 0;
+        const n = voteCounts(q)[a.slot] || 0;
+        const delegated = q.delegated?.[a.slot] || 0;
         const sending = voting?.value === a.value;
         const btn = el("button", `vote-answer${q.mine === a.value ? " mine" : ""}${sending ? " pending" : ""}`);
         btn.type = "button";
@@ -2540,18 +2645,26 @@ function renderVoteView() {
         bar.style.width = `${total ? (100 * n) / total : 0}%`;
         btn.append(bar, el("span", "vote-label", `${q.mine === a.value ? "✓ " : ""}${a.label}${sending ? " · sending…" : ""}`),
             el("span", "vote-count", String(n)));
+        if (delegated) btn.lastChild.appendChild(el("span", "delegated", `(${delegated} delegated)`));
         btn.addEventListener("click", () => castVote(a.value));
         return btn;
     }));
+    let score = "";
     let summary = "";
     if (q) {
-        summary = `${total} vote${total === 1 ? "" : "s"}`;
-        if (q.kind === "s" && total) {
-            const avg = q.counts.reduce((sum, n, i) => sum + n * (i - 2), 0) / total;
-            summary += ` · average ${avg > 0 ? "+" : ""}${avg.toFixed(1)}`;
+        const delegated = voteDelegatedTotal(q);
+        score = `${total} vote${total === 1 ? "" : "s"}${delegated ? ` (${delegated} delegated)` : ""}`;
+        summary = q.open ? "Everyone sees the totals. Who voted what is only shown for your own delegates." : "Final result.";
+        if (q.kind === "s") {
+            // Every vote added up: counts go from -2 to +2.
+            const sum = voteCounts(q).reduce((s, n, i) => s + n * (i - 2), 0);
+            const signed = (x, text) => `${x > 0 ? "+" : ""}${text}`;
+            score = `Score ${signed(sum, sum)} · ${score}`;
+            if (total) summary = `Average ${signed(sum, (sum / total).toFixed(1))}. ${summary}`;
         }
-        summary += q.open ? ". Everyone sees the totals, not who voted what." : ". Final result.";
     }
+    $("vote-score").textContent = score;
+    $("vote-delegate").textContent = q ? delegateText(scope, q) : "";
     $("vote-summary").textContent = summary;
     renderVoteAge();
     const isOwner = !!q && q.owner === myNodeNum;
@@ -2562,6 +2675,79 @@ function renderVoteView() {
     $("vote-close").disabled = !idle;
     $("vote-delete").hidden = !isOwner;
     $("vote-delete").disabled = !idle;
+}
+
+// What our delegate did on this question, or "" without one.
+function delegateText(scope, q) {
+    if (!q.theirs) return "";
+    const by = q.theirs.by || voteDelegateFor(scope, q.topic);
+    const name = by ? displayName(by) : "Your delegate";
+    if (q.theirs.value === null) {
+        return q.open ? `👥 ${name} votes for you here, but hasn't voted yet.` : `👥 ${name}, your delegate here, didn't vote.`;
+    }
+    const vote = voteAnswers(q).find((a) => a.value === q.theirs.value)?.label || String(q.theirs.value);
+    return q.mine === null ? `👥 ${name} voted for you: ${vote}` + (q.open ? ". Vote yourself to override it." : ".")
+        : `👥 ${name}, your delegate here, voted: ${vote}. Your own vote is the one that counts for you.`;
+}
+
+// ----- My delegates -----
+
+let delegatesShown = ""; // what the pickers were last drawn from
+
+// One picker per topic, from every chat on this server, and one for everything else. The choices
+// are the people we've given a private name (as for DMs), plus whoever is set now.
+function renderDelegates() {
+    const { scope } = openVote;
+    const mine = myDelegates(scope);
+    const saving = pendingVoteOps(scope).find((o) => o.kind === "vdeleg");
+    const named = namedNodes();
+    const names = new Map(); // tag -> name
+    for (const tag of Object.keys(mine)) if (tag !== "0") names.set(tag, "A topic this browser hasn't loaded");
+    for (const s of [...Object.keys(voteStore).filter((x) => x !== scope && scopeServer(x) === scopeServer(scope)), scope]) {
+        for (const t of Object.values(voteStore[s]?.topics || {})) if (t.tag) names.set(t.tag, t.name);
+    }
+    const topics = [...names].map(([tag, name]) => ({ tag, name })).sort((a, b) => a.name.localeCompare(b.name));
+    const everything = mine[0];
+    const rows = [{ tag: "0", name: topics.length ? "Everything, except topics set below" : "Everything", none: "Nobody (I vote myself)" },
+        ...topics.map((t) => ({ ...t,
+            none: everything ? `Same as Everything (${displayName(everything)})` : "Nobody (I vote myself)" }))]
+        .map((r) => {
+            const now = saving?.tag === r.tag ? saving.delegate : mine[r.tag] || null;
+            const nums = now && !named.includes(now) ? [now, ...named] : named;
+            return { ...r, now, choices: nums.map((num) => [num, displayName(num)]), saving: saving?.tag === r.tag };
+        });
+    $("vote-delegate-note").textContent = named.length
+        ? `Only people you've given a private name in the Nodes tab are listed. A delegate counts in any chat where you've both used lists or votes in the last 3 months.`
+        : "Nobody to choose yet. Give someone a private name in the Nodes tab first.";
+    // Redrawing would close a picker somebody has open, so only when something changed.
+    const idle = ready && !pendingVoteOps(scope).length;
+    const sig = JSON.stringify([scope, idle, rows]);
+    if (sig === delegatesShown) return;
+    delegatesShown = sig;
+    $("vote-delegate-rows").replaceChildren(...rows.map((r) => {
+        const label = el("label", "", r.saving ? `${r.name} · saving…` : r.name);
+        const select = el("select");
+        select.append(...[["", r.none], ...r.choices].map(([value, text]) => {
+            const o = el("option", "", text);
+            o.value = String(value);
+            return o;
+        }));
+        select.value = r.now ? String(r.now) : "";
+        select.disabled = !idle;
+        select.addEventListener("change", () => setDelegate(r.tag, select.value ? Number(select.value) : null));
+        label.appendChild(select);
+        return label;
+    }));
+}
+
+function setDelegate(tag, delegate) {
+    if (openVote?.id !== "delegates" || !ready || pendingVoteOps(openVote.scope).length) return;
+    const { scope } = openVote;
+    const who = delegate ? (delegate >>> 0).toString(16).padStart(8, "0") : "x";
+    setVoteStatus("");
+    delegatesShown = ""; // the picker already shows the new choice: redraw it either way
+    queueVoteChange(scope, `/vdeleg ${scope} ${tag} ${who}`, { kind: "vdeleg", tag, delegate });
+    renderVoteView();
 }
 
 // Are this scope's questions and totals being fetched (waiting their turn, or for the reply)?
@@ -2581,13 +2767,16 @@ function renderVoteAge() {
     const asked = votesAskedAt.get(scope) || 0;
     const loading = votesLoading(scope);
     $("vote-refresh").disabled = !ready || loading;
-    const age = countedAt ? `Totals from ${timeAgo(Math.floor(countedAt / 1000))}.` : "Other people's votes not loaded yet.";
+    const isDelegates = id === "delegates";
+    const ago = timeAgo(Math.floor(countedAt / 1000));
+    const age = isDelegates ? (countedAt ? `Updated ${ago}.` : "Not loaded yet.")
+        : countedAt ? `Totals from ${ago}.` : "Other people's votes not loaded yet.";
     const unanswered = asked > listedAt;
-    const out = $("vote-age");
+    const out = $(isDelegates ? "vote-delegate-age" : "vote-age");
     out.textContent = !ready ? `${age} Not connected.`
         : loading ? `↻ Reloading… can take a minute. ${age}`
         : unanswered ? `✗ The last reload got no answer. ${age} Tap ↻ to try again.`
-        : `${age} Tap ↻ for newer ones.`;
+        : isDelegates ? age : `${age} Tap ↻ for newer ones.`;
     out.classList.toggle("error", ready && !loading && unanswered);
 }
 
@@ -2596,7 +2785,7 @@ setInterval(renderVoteAge, 5000);
 // Reloads the open question if its totals are old: when it's opened, and when we connect.
 function refreshOpenVote() {
     if (!ready || !openVote || openVote.id === null) return;
-    if (Date.now() - (voteStore[openVote.scope]?.listedAt || 0) > VOTES_REFETCH_MS) queueVotesFetch(openVote.scope);
+    if (votesOld(openVote.scope)) queueVotesFetch(openVote.scope);
 }
 
 // What the new-question form holds: { text, options, kind, topic, newTopic, bytes }.
@@ -2649,7 +2838,8 @@ voteForm.addEventListener("submit", async (e) => {
     if (f.topic === "new" && !same) {
         // The topic first; the question follows when the server has given it an id.
         const payload = await encryptListText(scope, 0, "P", f.newTopic);
-        queueVoteChange(scope, `/vtopic ${scope} ${payload}`, { kind: "vtopic", name: f.newTopic, then: q });
+        const tag = await voteTopicTag(f.newTopic);
+        queueVoteChange(scope, `/vtopic ${scope} ${payload} ${tag}`, { kind: "vtopic", name: f.newTopic, tag, then: q });
         renderVoteView();
     } else await askQuestion(scope, { ...q, topic: same ? same.id : Number(f.topic) });
 });
