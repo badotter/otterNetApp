@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.0.11">
+    <meta name="version" content="1.0.12">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -37,7 +37,7 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.0.11</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.0.12</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
@@ -114,6 +114,55 @@
                         <button id="list-add-btn" type="submit" disabled>Add</button>
                     </form>
                     <div id="list-add-bytes" class="hint"></div>
+                </div>
+
+                <!-- One question (from a room's or channel's Vote menu), or the new-question form -->
+                <div id="vote-view" hidden>
+                    <div class="chat-header">
+                        <button id="vote-back" class="icon-btn" aria-label="Back to the chat">&#8592;</button>
+                        <div class="chat-title">
+                            <div id="vote-title"></div>
+                            <div id="vote-subtitle" class="sub"></div>
+                        </div>
+                        <button id="vote-refresh" class="icon-btn" type="button" aria-label="Reload the totals" title="Reload the totals">&#8635;</button>
+                    </div>
+                    <form id="vote-form" class="node-form list-settings" autocomplete="off" hidden>
+                        <label>Question
+                            <input type="text" id="vote-text" placeholder="e.g. Should we buy a second antenna?">
+                        </label>
+                        <label>Answers
+                            <select id="vote-kind">
+                                <option value="s">Scale: -2 (strongly against) to +2 (strongly for)</option>
+                                <option value="b">True / False</option>
+                                <option value="c">Multiple choice (pick one)</option>
+                            </select>
+                        </label>
+                        <label id="vote-options-row" hidden>Options, one per line (2 to 6)
+                            <textarea id="vote-options" rows="4"></textarea>
+                        </label>
+                        <label>Topic
+                            <select id="vote-topic"></select>
+                        </label>
+                        <label id="vote-new-topic-row" hidden>New topic's name
+                            <input type="text" id="vote-new-topic" placeholder="e.g. Money">
+                        </label>
+                        <div class="buttons">
+                            <button type="submit" id="vote-ask" class="btn primary">Ask</button>
+                            <button type="button" id="vote-cancel" class="btn">Cancel</button>
+                        </div>
+                        <div id="vote-bytes" class="hint"></div>
+                    </form>
+                    <div id="vote-status" class="key-status" role="status"></div>
+                    <div id="vote-body">
+                        <div id="vote-question"></div>
+                        <div id="vote-answers"></div>
+                        <p id="vote-summary" class="hint"></p>
+                        <div class="buttons">
+                            <button type="button" id="vote-takeback" class="btn" hidden>Take back my vote</button>
+                            <button type="button" id="vote-close" class="btn" hidden>Close voting</button>
+                            <button type="button" id="vote-delete" class="btn danger" hidden>Delete question</button>
+                        </div>
+                    </div>
                 </div>
             </section>
 

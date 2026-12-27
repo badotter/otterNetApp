@@ -532,6 +532,86 @@ h1 .version {
     color: #ff8a9a;
 }
 
+/* ---------- Votes ---------- */
+
+.vote-menu .menu-list {
+    width: max-content;
+    max-width: calc(100vw - 120px);
+    max-height: 60vh;
+    overflow-y: auto;
+}
+
+.vote-menu .menu-item {
+    white-space: normal;
+}
+
+#vote-form [hidden] {
+    display: none;
+}
+
+#vote-status {
+    margin-top: 6px;
+}
+
+#vote-question {
+    padding: 12px 4px;
+    font-size: 1.15em;
+    font-weight: bold;
+    word-wrap: break-word;
+}
+
+.vote-answer {
+    position: relative;
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    margin-bottom: 8px;
+    padding: 12px;
+    overflow: hidden;
+    font: inherit;
+    color: #e0e0e0;
+    text-align: left;
+    background-color: #1e1e1e;
+    border: 1px solid #444;
+    border-radius: 8px;
+    cursor: pointer;
+}
+
+.vote-answer:disabled {
+    cursor: default;
+}
+
+.vote-answer.mine {
+    border-color: #03dac6;
+}
+
+.vote-answer.pending {
+    opacity: 0.55;
+}
+
+/* The share of the votes, drawn behind the label. */
+.vote-bar {
+    position: absolute;
+    inset: 0 auto 0 0;
+    background-color: #035e57;
+}
+
+.vote-label,
+.vote-count {
+    position: relative;
+}
+
+.vote-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+#vote-bytes {
+    text-align: right;
+    min-height: 1.2em;
+}
+
 /* ---------- Keys tab ---------- */
 
 .key-actions {

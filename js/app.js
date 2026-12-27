@@ -72,7 +72,10 @@
 // the server chat only checks for missed ones every 5 minutes (was 15 s / 60 s). Opening the
 // Lists menu reloads the index after 2 minutes (was 1), and only if the menu stays open.
 
-const APP_VERSION = "1.0.11";
+// 1.0.12: votes. A Vote menu next to Lists in every room and channel: questions by topic, on a
+// -2 to +2 scale, true/false or multiple choice, with live totals. Needs Pico 1.2.22.
+
+const APP_VERSION = "1.0.12";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -398,6 +401,7 @@ function openChat(key, { push = true } = {}) {
     getConversation(key);
     openChatKey = key;
     hideListView();
+    hideVoteView();
     switchTab("chats");
     chatListView.hidden = true;
     chatView.hidden = false;
@@ -420,6 +424,7 @@ function openChat(key, { push = true } = {}) {
 function closeChat() {
     openChatKey = null;
     hideListView();
+    hideVoteView();
     chatView.hidden = true;
     chatListView.hidden = false;
     renderChatList();
@@ -627,6 +632,7 @@ function updateComposer() {
     sendBtn.disabled = !ready || bytes === 0 || bytes > limit;
     renderCommandBar();
     renderListView(); // connect/disconnect enables or disables its buttons too
+    renderVoteView();
 }
 
 // Send what's in the message box to the open chat.
@@ -885,6 +891,7 @@ function handleServerLine(server, body, time) {
     }
     if (handleRoomLine(server, body, time)) return true;
     if (handleListLine(server, body)) return true;
+    if (handleVoteLine(server, body)) return true;
     let m = DM_LINE_RE.exec(body);
     if (m) {
         const from = parseInt(m[2], 16);
@@ -1395,6 +1402,7 @@ function pinScopeServer(scope, server) {
 }
 
 // AAD: scope id (4) | node that encrypted it (4, BE) | list id (4, BE) | "T" title or "I" item.
+// Votes use it too: "P" for a topic name (id 0), "Q" for a question (id = its topic).
 function listAad(scope, sender, listId, kind) {
     const aad = new Uint8Array(13);
     for (let i = 0; i < 4; i++) aad[i] = parseInt(scope.slice(i * 2, i * 2 + 2), 16);
@@ -1424,7 +1432,8 @@ async function decryptListText(scope, sender, listId, kind, payload) {
             await scopes.get(scope).cryptoKey, bytes.slice(12));
         return new TextDecoder().decode(pt);
     } catch {
-        return kind === "T" ? "🔒 (can't read title)" : "🔒 (can't read this item)";
+        return { T: "🔒 (can't read title)", P: "🔒 (can't read topic)", Q: "🔒 (can't read this question)" }[kind] ||
+            "🔒 (can't read this item)";
     }
 }
 
@@ -1475,8 +1484,9 @@ setInterval(() => {
     if (!ready) return;
     // A queued reload of a list that's no longer open can wait until it's opened again.
     for (let k = listOutbox.length - 1; k >= 0; k--) {
-        if (listOutbox[k].whileMenuOpen && openMenu !== listsMenuEl) {
-            listsAskedAt.delete(listOutbox[k].scope); // ask next time the menu opens
+        const votes = listOutbox[k].votes;
+        if (listOutbox[k].whileMenuOpen && openMenu !== (votes ? voteMenuEl : listsMenuEl)) {
+            (votes ? votesAskedAt : listsAskedAt).delete(listOutbox[k].scope); // ask next time the menu opens
             listOutbox.splice(k, 1);
             continue;
         }
@@ -1501,7 +1511,8 @@ setInterval(() => {
         listPending.get(e.scope).push(e.op);
     }
     if (e.text === `/lists ${e.scope}`) listIndexIncoming.delete(e.scope); // start clean
-    sendHiddenText(e.server, e.text, "[Lists]");
+    if (e.votes && !e.more) voteIncoming.delete(e.scope);
+    sendHiddenText(e.server, e.text, e.text.startsWith("/v") ? "[Vote]" : "[Lists]");
 }, 1000);
 
 // The oldest change of this kind (any kind if null) waiting for an answer in this scope.
@@ -1522,6 +1533,10 @@ const LIST_OP_NAMES = { new: "Making the list", add: "Adding", edit: "Saving the
     set: "Saving settings", drop: "Deleting the list" };
 
 function listOpFailed(scope, op, why) {
+    if (op && op.kind in VOTE_OP_NAMES) {
+        voteOpFailed(scope, op, why);
+        return;
+    }
     const what = op ? LIST_OP_NAMES[op.kind] : "A list change";
     log(`[Lists] ${what} failed: ${why}`);
     if (op?.kind === "drop") {
@@ -1814,6 +1829,7 @@ function setListStatus(text, isError = false) {
 }
 
 function showListView(chatKey, scope, id, { push = true, replace = false } = {}) {
+    hideVoteView();
     openChatKey = chatKey;
     openList = { chatKey, scope, id };
     listSettingsOpen = id === null;
@@ -2053,6 +2069,506 @@ $("list-back").addEventListener("click", () => {
     if (!openList) return;
     if (history.state?.list) history.back();
     else openChat(openList.chatKey, { push: false });
+});
+
+// ---------- Votes (questions stored on a server, scoped to a room or a channel) ----------
+// Protocol: docs/protocol_spec.md, "Votes". Every room and channel has a "Vote" menu next to
+// "Lists". Questions, options and topic names are encrypted like lists and never change once
+// asked, so each is downloaded once; after that a reload only brings the totals. The votes
+// themselves are plain numbers, so the server can count them. It sends out totals and your own
+// vote, never who voted what. Commands share the lists' queue (listOutbox, listPending).
+
+const VOTE_TEXT_MAX_BYTES = 92;  // question and options together
+const VOTE_TOPIC_MAX_BYTES = 32;
+const VOTE_OPTIONS_MAX = 6;
+const VOTES_REFETCH_MS = 2 * 60 * 1000; // opening the menu or a question reloads after this long
+const VOTE_SCALE = [[2, "Strongly for"], [1, "For"], [0, "Neutral"], [-1, "Against"], [-2, "Strongly against"]];
+const VOTE_KINDS = { s: "-2 to +2", b: "true / false", c: "multiple choice" };
+
+// Cache, saved in this browser: { "<scope>": { listedAt, topics: { "<id>": { id, creator, name } },
+// qs: { "<id>": { id, owner, topic, kind, slots, time (s), text, options, open, counts, mine } } } }
+// `counts` go from the lowest value to the highest; `mine` is null if we haven't voted.
+const voteStore = store.get("votes", {});
+const saveVotes = () => store.set("votes", voteStore);
+const voteIncoming = new Map();  // scope -> { topics, qs, totals } from the reply being received
+const votesAskedAt = new Map();  // scope -> ms we last asked for "/votes"
+
+let openVote = null;             // { chatKey, scope, id } (id null = the new-question form)
+
+const voteView = $("vote-view");
+const voteForm = $("vote-form");
+const voteTextInput = $("vote-text");
+const voteKindSelect = $("vote-kind");
+const voteOptionsInput = $("vote-options");
+const voteTopicSelect = $("vote-topic");
+const voteNewTopicInput = $("vote-new-topic");
+const voteStatusEl = $("vote-status");
+
+function voteData(scope) {
+    if (!voteStore[scope]) voteStore[scope] = { topics: {}, qs: {} };
+    return voteStore[scope];
+}
+
+const voteSlots = (kind, options) => (kind === "s" ? 5 : kind === "b" ? 2 : options);
+const voteTotal = (q) => (q.counts || []).reduce((a, b) => a + b, 0);
+const voteTopicName = (scope, id) => (id ? voteStore[scope]?.topics[id]?.name || "…" : "General");
+
+// A question's answers in the order shown: [{ value, slot (index in counts), label }].
+function voteAnswers(q) {
+    if (q.kind === "s") return VOTE_SCALE.map(([v, name]) => ({ value: v, slot: v + 2, label: `${v > 0 ? "+" : ""}${v} ${name}` }));
+    if (q.kind === "b") return [{ value: 1, slot: 1, label: "True" }, { value: 0, slot: 0, label: "False" }];
+    return Array.from({ length: q.slots }, (_, i) => ({ value: i, slot: i, label: q.options?.[i] || `Option ${i + 1}` }));
+}
+
+// ----- Sending -----
+
+// Asks for questions and topics we don't have yet, and everybody's totals. `more` continues a
+// reply that was too long for one go.
+function queueVotesFetch(scope, { delayMs = 0, force = false, whileMenuOpen = false, more = null } = {}) {
+    const waiting = listOutbox.find((e) => e.votes && e.scope === scope);
+    if (waiting) {
+        if (!whileMenuOpen) waiting.whileMenuOpen = false;
+        return;
+    }
+    if (!force && Date.now() - (votesAskedAt.get(scope) || 0) < 30 * 1000) return;
+    const d = voteData(scope);
+    const last = (o) => Math.max(0, ...Object.keys(o).map(Number));
+    const [q, t] = more || [d.healQ ?? last(d.qs), d.healT ?? last(d.topics)];
+    if (!queueListCommand(scope, `/votes ${scope} ${q} ${t}`, null, delayMs)) {
+        setVoteStatus("No otterNet server known yet.", true);
+        return;
+    }
+    votesAskedAt.set(scope, Date.now());
+    Object.assign(listOutbox[listOutbox.length - 1], { votes: true, more: !!more, whileMenuOpen });
+}
+
+function queueVoteChange(scope, text, op) {
+    if (queueListCommand(scope, text, op)) return true;
+    setVoteStatus("No otterNet server known yet.", true);
+    return false;
+}
+
+// Changes in this scope not yet answered (queued or sent).
+function pendingVoteOps(scope) {
+    const queued = listOutbox.filter((e) => e.scope === scope && e.op).map((e) => e.op);
+    return [...(listPending.get(scope) || []), ...queued].filter((o) => o.kind in VOTE_OP_NAMES);
+}
+
+function takeVoteOp(scope, match) {
+    const ops = listPending.get(scope) || [];
+    const i = ops.findIndex((o) => o.kind in VOTE_OP_NAMES && match(o));
+    return i >= 0 ? ops.splice(i, 1)[0] : null;
+}
+
+const VOTE_OP_NAMES = { vtopic: "Making the topic", vnew: "Asking the question", vote: "Voting",
+    vclose: "Closing the question", vdrop: "Deleting the question" };
+
+function voteOpFailed(scope, op, why) {
+    const what = op ? VOTE_OP_NAMES[op.kind] : "A vote";
+    log(`[Vote] ${what} failed: ${why}`);
+    if (scopes.has(scope)) queueVotesFetch(scope, { delayMs: 3000, force: true }); // it may have gone through
+    if (openVote?.scope === scope) {
+        setVoteStatus(`✗ ${what} failed: ${why}`, true);
+        renderVoteView();
+    }
+}
+
+// Sends a new question. The topic's id is part of the encryption, so it must exist by now.
+async function askQuestion(scope, { text, options, kind, topic }) {
+    const payload = await encryptListText(scope, topic, "Q", [text, ...options].join(LIST_FIELD_SEP));
+    const type = kind === "c" ? `c${options.length}` : kind;
+    queueVoteChange(scope, `/vnew ${scope} ${topic} ${type} ${payload}`, { kind: "vnew", q: { text, options, kind, topic } });
+    renderVoteView();
+}
+
+// ----- Replies -----
+
+const VOTE_LINE_RE = /^#(vtopics|vqs|vts|vdone|vmore|vtopic|vnew|voted|vclosed|vdropped|verr) /;
+
+// Vote lines from a server. Returns true if handled. Every one is harmless to apply twice, so a
+// resent reply (our ack was lost) needs no special care, except an "#vdone" without its totals.
+function handleVoteLine(server, body) {
+    if (/^#(vtopics|vqs|vts) /.test(body) && body.includes(" ~ ")) {
+        for (const line of body.split(" ~ ")) handleVoteLine(server, line);
+        return true;
+    }
+    const m = VOTE_LINE_RE.exec(body);
+    if (!m) return false;
+    const kind = m[1];
+    const tok = body.split(" ");
+    const scope = tok[1];
+    if (kind === "verr") {
+        voteOpFailed(scope, takeVoteOp(scope, () => true), tok.slice(3).join(" ") || "refused");
+        return true;
+    }
+    if (!scopes.has(scope)) {
+        log(`[Vote] ${displayName(server)} sent votes for scope ${scope}, which isn't one of our chats.`);
+        return true;
+    }
+    pinScopeServer(scope, server);
+    const d = voteData(scope);
+    const id = Number(tok[2]);
+    const parseCounts = (s) => (s || "").split(",").map(Number);
+    if (!voteIncoming.has(scope)) voteIncoming.set(scope, { topics: new Map(), qs: new Map(), totals: new Map() });
+    const incoming = voteIncoming.get(scope);
+
+    switch (kind) {
+        case "vtopics":
+            for (let i = 2; i + 2 < tok.length; i += 3) {
+                const t = { id: Number(tok[i]), creator: parseInt(tok[i + 1], 16) };
+                incoming.topics.set(t.id, decryptListText(scope, t.creator, 0, "P", tok[i + 2]).then((name) => ({ ...t, name })));
+            }
+            return true;
+        case "vqs":
+            for (let i = 2; i + 5 < tok.length; i += 6) {
+                const q = { id: Number(tok[i]), owner: parseInt(tok[i + 1], 16), topic: Number(tok[i + 2]),
+                    kind: tok[i + 3][0], slots: voteSlots(tok[i + 3][0], Number(tok[i + 3].slice(1))), time: Number(tok[i + 4]) };
+                incoming.qs.set(q.id, decryptListText(scope, q.owner, q.topic, "Q", tok[i + 5]).then((plain) => {
+                    const [text, ...options] = plain.split(LIST_FIELD_SEP);
+                    return { ...q, text, options };
+                }));
+            }
+            return true;
+        case "vts":
+            for (let i = 2; i + 3 < tok.length; i += 4) {
+                incoming.totals.set(Number(tok[i]), { open: tok[i + 1] === "o", counts: parseCounts(tok[i + 2]),
+                    mine: tok[i + 3] === "x" ? null : Number(tok[i + 3]) });
+            }
+            return true;
+        case "vmore":
+        case "vdone": {
+            if (kind === "vdone" && incoming.totals.size < Number(tok[2])) {
+                log(`[Vote] "${body}" came with ${incoming.totals.size} total(s), a repeat or a lost part: ignored`);
+                voteIncoming.delete(scope);
+                return true;
+            }
+            voteIncoming.delete(scope);
+            if (kind === "vmore") queueVotesFetch(scope, { delayMs: 3000, force: true, more: [Number(tok[2]), Number(tok[3])] });
+            Promise.all([Promise.all(incoming.topics.values()), Promise.all(incoming.qs.values())]).then(([topics, qs]) => {
+                for (const t of topics) d.topics[t.id] = t;
+                for (const q of qs) d.qs[q.id] = { ...d.qs[q.id], ...q };
+                if (kind === "vdone") applyVoteTotals(scope, d, incoming.totals);
+                saveVotes();
+                refreshVoteMenu();
+                if (openVote?.scope === scope) renderVoteView();
+            });
+            return true;
+        }
+        case "vtopic": {
+            const op = takeVoteOp(scope, (o) => o.kind === "vtopic");
+            if (op) {
+                d.topics[id] = { id, creator: myNodeNum, name: op.name };
+                askQuestion(scope, { ...op.then, topic: id });
+            } else queueVotesFetch(scope, { delayMs: 3000, force: true }); // a late reply: get its name
+            break;
+        }
+        case "vnew": {
+            const op = takeVoteOp(scope, (o) => o.kind === "vnew");
+            if (!op) {
+                queueVotesFetch(scope, { delayMs: 3000, force: true });
+                break;
+            }
+            const slots = voteSlots(op.q.kind, op.q.options.length);
+            d.qs[id] = { ...op.q, id, owner: myNodeNum, slots, time: Math.floor(Date.now() / 1000), open: true,
+                counts: Array(slots).fill(0), mine: null };
+            log(`[Vote] Asked question ${id} "${op.q.text}"`);
+            if (openVote?.scope === scope && openVote.id === null) {
+                showVoteView(openVote.chatKey, scope, id, { replace: true });
+                setVoteStatus("✓ Question asked. Add your own vote below.");
+            }
+            break;
+        }
+        case "voted": {
+            const mine = tok[3] === "x" ? null : Number(tok[3]);
+            const op = takeVoteOp(scope, (o) => o.kind === "vote" && o.id === id && o.value === mine);
+            if (d.qs[id]) Object.assign(d.qs[id], { mine, counts: parseCounts(tok[4]) });
+            if (op && openVote?.scope === scope && openVote.id === id) setVoteStatus(mine === null ? "✓ Vote taken back." : "✓ Vote counted.");
+            break;
+        }
+        case "vclosed":
+            takeVoteOp(scope, (o) => o.kind === "vclose" && o.id === id);
+            if (d.qs[id]) Object.assign(d.qs[id], { open: false, counts: parseCounts(tok[3]) });
+            if (openVote?.scope === scope && openVote.id === id) setVoteStatus("✓ Voting closed.");
+            break;
+        case "vdropped":
+            takeVoteOp(scope, (o) => o.kind === "vdrop" && o.id === id);
+            delete d.qs[id];
+            log(`[Vote] Deleted question ${id}.`);
+            if (openVote?.scope === scope && openVote.id === id) openChat(openVote.chatKey, { push: false });
+            break;
+    }
+    saveVotes();
+    refreshVoteMenu();
+    if (openVote?.scope === scope) renderVoteView();
+    return true;
+}
+
+// A whole reply is in: keep the questions the server still has, with their new totals. If we
+// have a total for a question (or a question in a topic) we never got the text of, ask once
+// more, from just before it.
+function applyVoteTotals(scope, d, totals) {
+    const healing = d.healQ !== undefined || d.healT !== undefined;
+    delete d.healQ;
+    delete d.healT;
+    const lostQ = [...totals.keys()].filter((id) => d.qs[id]?.text === undefined);
+    const qs = {};
+    for (const [id, t] of totals) if (!lostQ.includes(id)) qs[id] = { ...d.qs[id], ...t };
+    d.qs = qs;
+    d.listedAt = Date.now();
+    const lostT = Object.values(qs).map((q) => q.topic).filter((t) => t && !d.topics[t]);
+    log(`[Vote] ${totals.size} question(s) in ${chatTitle(scopes.get(scope).chatKey)}`);
+    if ((!lostQ.length && !lostT.length) || healing) return;
+    if (lostQ.length) d.healQ = Math.min(...lostQ) - 1;
+    if (lostT.length) d.healT = Math.min(...lostT) - 1;
+    queueVotesFetch(scope, { delayMs: 3000, force: true });
+}
+
+// ----- Vote menu (in room and channel chats) -----
+
+function voteMenuItems(chatKey) {
+    const scope = knownScope(chatKey);
+    if (!scope) {
+        const ch = chatKey?.startsWith("ch:") ? channels.get(Number(chatKey.slice(3))) : null;
+        if (chatKey?.startsWith("ch:") && ch?.psk === undefined) {
+            return [{ label: "Connect to the radio once, so the app learns this channel's key.", disabled: true }];
+        }
+        chatScope(chatKey).then(refreshVoteMenu);
+        return [{ label: "Working out this chat's questions…", disabled: true }];
+    }
+    const d = voteStore[scope];
+    const qs = Object.values(d?.qs || {}).filter((q) => q.counts).sort((a, b) => (b.open - a.open) || (b.id - a.id));
+    const ops = pendingVoteOps(scope);
+    const items = qs.map((q) => {
+        const topic = q.topic ? `${voteTopicName(scope, q.topic)}: ` : "";
+        if (ops.some((o) => o.kind === "vdrop" && o.id === q.id)) return { label: `🗑 ${topic}${q.text}: deleting…`, disabled: true };
+        const n = voteTotal(q);
+        return { label: `${q.open ? "🗳" : "🔒"} ${topic}${q.text} (${n} vote${n === 1 ? "" : "s"})${q.mine === null ? "" : " ✓"}`,
+            action: () => showVoteView(chatKey, scope, q.id) };
+    });
+    if (!qs.length) items.push({ label: d?.listedAt ? "No questions here yet." : "Checking for questions…", disabled: true });
+    items.push({ label: "＋ New question", action: () => showVoteView(chatKey, scope, null) });
+    if (ready && Date.now() - (d?.listedAt || 0) > VOTES_REFETCH_MS) {
+        queueVotesFetch(scope, { delayMs: LISTS_MENU_WAIT_MS, whileMenuOpen: true });
+    }
+    const asked = votesAskedAt.get(scope) || 0;
+    if (ready && asked > (d?.listedAt || 0) && Date.now() - asked < LISTS_WAIT_MS) {
+        items.push({ label: "↻ Reloading… can take a minute", disabled: true });
+    } else {
+        const age = d?.listedAt ? ` (updated ${timeAgo(Math.floor(d.listedAt / 1000))})` : "";
+        items.push({ label: `↻ Reload votes${age}`, action: () => {
+            if (!ready) return;
+            queueVotesFetch(scope, { force: true });
+            setTimeout(() => { if (openMenu !== voteMenuEl) voteMenuEl.querySelector(".menu-btn").click(); }, 0);
+        } });
+    }
+    return items;
+}
+
+const VOTE_MENU = { label: "Vote", items: () => voteMenuItems(openChatKey) };
+const voteMenuEl = buildMenu(VOTE_MENU, "lists"); // shown wherever the Lists menu is
+voteMenuEl.classList.add("vote-menu");
+
+function refreshVoteMenu() {
+    if (openMenu === voteMenuEl) fillMenu(VOTE_MENU, voteMenuEl.querySelector(".menu-list"));
+}
+
+// ----- Question view -----
+
+function setVoteStatus(text, isError = false) {
+    voteStatusEl.textContent = text;
+    voteStatusEl.classList.toggle("error", isError);
+}
+
+function showVoteView(chatKey, scope, id, { push = true, replace = false } = {}) {
+    hideListView();
+    openChatKey = chatKey;
+    openVote = { chatKey, scope, id };
+    switchTab("chats");
+    chatListView.hidden = true;
+    chatView.hidden = true;
+    voteView.hidden = false;
+    setVoteStatus("");
+    const state = { chat: chatKey, vote: { scope, id } };
+    if (replace) history.replaceState(state, "");
+    else if (push) history.pushState(state, "");
+    if (id === null) {
+        voteTextInput.value = "";
+        voteOptionsInput.value = "";
+        voteNewTopicInput.value = "";
+        voteKindSelect.value = "s";
+        const topics = Object.values(voteStore[scope]?.topics || {}).sort((a, b) => a.name.localeCompare(b.name));
+        voteTopicSelect.replaceChildren(...[["0", "General"], ...topics.map((t) => [String(t.id), t.name]), ["new", "＋ New topic…"]]
+            .map(([value, label]) => {
+                const o = el("option", "", label);
+                o.value = value;
+                return o;
+            }));
+        voteTopicSelect.value = "0";
+    } else if (ready && Date.now() - (voteStore[scope]?.listedAt || 0) > VOTES_REFETCH_MS) {
+        queueVotesFetch(scope);
+    }
+    renderVoteView();
+    if (id === null) voteTextInput.focus();
+}
+
+function hideVoteView() {
+    openVote = null;
+    voteView.hidden = true;
+}
+
+function renderVoteView() {
+    if (!openVote) return;
+    const { chatKey, scope, id } = openVote;
+    const isNew = id === null;
+    const q = isNew ? null : voteStore[scope]?.qs[id];
+    const ops = pendingVoteOps(scope);
+    const by = (num) => (num === myNodeNum ? "you" : displayName(num));
+
+    $("vote-title").textContent = isNew ? "New question" : q ? `${q.open ? "🗳" : "🔒"} ${voteTopicName(scope, q.topic)}` : "Question";
+    $("vote-subtitle").textContent = isNew ? `in ${chatTitle(chatKey)}`
+        : q ? `${q.open ? "open" : "closed"} · ${VOTE_KINDS[q.kind] || ""} · asked by ${by(q.owner)}, ${clockTime(q.time * 1000)} · in ${chatTitle(chatKey)}`
+        : `in ${chatTitle(chatKey)}`;
+    $("vote-refresh").hidden = isNew;
+    $("vote-refresh").disabled = !ready;
+    voteForm.hidden = !isNew;
+    $("vote-body").hidden = isNew;
+    if (isNew) {
+        renderVoteForm();
+        return;
+    }
+    $("vote-question").textContent = q ? q.text : "This question isn't on the server any more.";
+    const mineOps = ops.filter((o) => o.id === id);
+    const voting = mineOps.findLast((o) => o.kind === "vote");
+    const total = q ? voteTotal(q) : 0;
+    $("vote-answers").replaceChildren(...(q ? voteAnswers(q) : []).map((a) => {
+        const n = q.counts?.[a.slot] || 0;
+        const sending = voting?.value === a.value;
+        const btn = el("button", `vote-answer${q.mine === a.value ? " mine" : ""}${sending ? " pending" : ""}`);
+        btn.type = "button";
+        btn.disabled = !ready || !q.open || mineOps.length > 0;
+        const bar = el("span", "vote-bar");
+        bar.style.width = `${total ? (100 * n) / total : 0}%`;
+        btn.append(bar, el("span", "vote-label", `${q.mine === a.value ? "✓ " : ""}${a.label}${sending ? " · sending…" : ""}`),
+            el("span", "vote-count", String(n)));
+        btn.addEventListener("click", () => castVote(a.value));
+        return btn;
+    }));
+    let summary = "";
+    if (q) {
+        summary = `${total} vote${total === 1 ? "" : "s"}`;
+        if (q.kind === "s" && total) {
+            const avg = q.counts.reduce((sum, n, i) => sum + n * (i - 2), 0) / total;
+            summary += ` · average ${avg > 0 ? "+" : ""}${avg.toFixed(1)}`;
+        }
+        summary += q.open ? ". Everyone sees the totals, not who voted what." : ". Final result.";
+    }
+    $("vote-summary").textContent = summary;
+    const isOwner = !!q && q.owner === myNodeNum;
+    const idle = ready && mineOps.length === 0;
+    $("vote-takeback").hidden = !q || !q.open || q.mine === null;
+    $("vote-takeback").disabled = !idle;
+    $("vote-close").hidden = !isOwner || !q.open;
+    $("vote-close").disabled = !idle;
+    $("vote-delete").hidden = !isOwner;
+    $("vote-delete").disabled = !idle;
+}
+
+// What the new-question form holds: { text, options, kind, topic, newTopic, bytes }.
+function readVoteForm() {
+    const clean = (s) => s.replaceAll(LIST_FIELD_SEP, " ").trim();
+    const kind = voteKindSelect.value;
+    const text = clean(voteTextInput.value);
+    const options = kind === "c" ? voteOptionsInput.value.split("\n").map(clean).filter(Boolean) : [];
+    const topic = voteTopicSelect.value;
+    return { text, options, kind, topic, newTopic: topic === "new" ? clean(voteNewTopicInput.value) : "",
+        bytes: utf8Len([text, ...options].join(LIST_FIELD_SEP)) };
+}
+
+function renderVoteForm() {
+    const f = readVoteForm();
+    $("vote-options-row").hidden = f.kind !== "c";
+    $("vote-new-topic-row").hidden = f.topic !== "new";
+    const out = $("vote-bytes");
+    out.textContent = f.text ? `${f.bytes} / ${VOTE_TEXT_MAX_BYTES} bytes${f.kind === "c" ? ", options included" : ""}` : "";
+    out.classList.toggle("over", f.bytes > VOTE_TEXT_MAX_BYTES);
+    const asking = pendingVoteOps(openVote.scope).some((o) => o.kind === "vnew" || o.kind === "vtopic");
+    $("vote-ask").disabled = !ready || asking;
+}
+
+for (const input of [voteTextInput, voteOptionsInput, voteNewTopicInput]) input.addEventListener("input", () => openVote && renderVoteForm());
+for (const select of [voteKindSelect, voteTopicSelect]) select.addEventListener("change", () => openVote && renderVoteForm());
+
+voteForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!openVote || openVote.id !== null || !ready) return;
+    const { scope } = openVote;
+    // A second tap would ask it twice.
+    if (pendingVoteOps(scope).some((o) => o.kind === "vnew" || o.kind === "vtopic") || $("vote-ask").disabled) return;
+    const f = readVoteForm();
+    const problem = !f.text ? "Type a question."
+        : f.kind === "c" && (f.options.length < 2 || f.options.length > VOTE_OPTIONS_MAX) ? `Give 2 to ${VOTE_OPTIONS_MAX} options, one per line.`
+        : f.bytes > VOTE_TEXT_MAX_BYTES ? `Too long: the question${f.kind === "c" ? " and its options" : ""} can be ${VOTE_TEXT_MAX_BYTES} bytes at most.`
+        : f.topic === "new" && !f.newTopic ? "Name the new topic."
+        : utf8Len(f.newTopic) > VOTE_TOPIC_MAX_BYTES ? `Topic names are limited to ${VOTE_TOPIC_MAX_BYTES} bytes.`
+        : "";
+    if (problem) {
+        setVoteStatus(problem, true);
+        return;
+    }
+    $("vote-ask").disabled = true; // until the command is queued
+    setVoteStatus("Asking… this can take a minute over the radio.");
+    const q = { text: f.text, options: f.options, kind: f.kind };
+    const same = Object.values(voteStore[scope]?.topics || {}).find((t) => t.name.toLowerCase() === f.newTopic.toLowerCase());
+    if (f.topic === "new" && !same) {
+        // The topic first; the question follows when the server has given it an id.
+        const payload = await encryptListText(scope, 0, "P", f.newTopic);
+        queueVoteChange(scope, `/vtopic ${scope} ${payload}`, { kind: "vtopic", name: f.newTopic, then: q });
+        renderVoteView();
+    } else await askQuestion(scope, { ...q, topic: same ? same.id : Number(f.topic) });
+});
+
+// value null takes the vote back.
+function castVote(value) {
+    if (!openVote || openVote.id === null || !ready) return;
+    const { scope, id } = openVote;
+    const q = voteStore[scope]?.qs[id];
+    if (!q || q.mine === value || pendingVoteOps(scope).some((o) => o.id === id)) return;
+    setVoteStatus("");
+    queueVoteChange(scope, `/vote ${scope} ${id} ${value === null ? "x" : value}`, { kind: "vote", id, value });
+    renderVoteView();
+}
+
+function changeQuestion(kind, command, question) {
+    if (!openVote || openVote.id === null || !ready) return false;
+    const { scope, id } = openVote;
+    if (pendingVoteOps(scope).some((o) => o.id === id) || !confirm(question)) return false;
+    return queueVoteChange(scope, `${command} ${scope} ${id}`, { kind, id });
+}
+
+$("vote-takeback").addEventListener("click", () => castVote(null));
+
+$("vote-close").addEventListener("click", () => {
+    if (!changeQuestion("vclose", "/vclose", "Close voting for everyone? The result becomes final, and it can't be reopened.")) return;
+    setVoteStatus("Closing…");
+    renderVoteView();
+});
+
+$("vote-delete").addEventListener("click", () => {
+    if (changeQuestion("vdrop", "/vdrop", "Delete this question and its votes, for everyone?")) $("vote-back").click();
+});
+
+$("vote-cancel").addEventListener("click", () => $("vote-back").click());
+
+$("vote-refresh").addEventListener("click", () => {
+    if (!openVote || !ready) return;
+    queueVotesFetch(openVote.scope, { force: true });
+    setVoteStatus("Reloading…");
+});
+
+$("vote-back").addEventListener("click", () => {
+    if (!openVote) return;
+    if (history.state?.vote) history.back();
+    else openChat(openVote.chatKey, { push: false });
 });
 
 // ---------- Nodes ----------
@@ -3047,6 +3563,7 @@ $("chat-back").addEventListener("click", () => {
 });
 window.addEventListener("popstate", (e) => {
     if (e.state?.list) showListView(e.state.chat, e.state.list.scope, e.state.list.id, { push: false });
+    else if (e.state?.vote) showVoteView(e.state.chat, e.state.vote.scope, e.state.vote.id, { push: false });
     else if (e.state?.chat) openChat(e.state.chat, { push: false });
     else if (openChatKey) closeChat();
 });
