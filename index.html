@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.0.12">
+    <meta name="version" content="1.0.13">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -37,7 +37,7 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.0.12</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.0.13</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
@@ -157,6 +157,7 @@
                         <div id="vote-question"></div>
                         <div id="vote-answers"></div>
                         <p id="vote-summary" class="hint"></p>
+                        <p id="vote-age" class="hint"></p>
                         <div class="buttons">
                             <button type="button" id="vote-takeback" class="btn" hidden>Take back my vote</button>
                             <button type="button" id="vote-close" class="btn" hidden>Close voting</button>

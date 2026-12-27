@@ -635,6 +635,7 @@ h1 .version {
     margin-bottom: 6px;
 }
 
+.hint.error,
 .key-status.error {
     color: #ff8a9a;
 }

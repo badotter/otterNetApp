@@ -75,7 +75,10 @@
 // 1.0.12: votes. A Vote menu next to Lists in every room and channel: questions by topic, on a
 // -2 to +2 scale, true/false or multiple choice, with live totals. Needs Pico 1.2.22.
 
-const APP_VERSION = "1.0.12";
+// 1.0.13: a question says how old its totals are, and whether a reload is running or got no
+// answer (it used to just keep showing the old ones). It also reloads when we connect.
+
+const APP_VERSION = "1.0.13";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -2281,13 +2284,13 @@ function handleVoteLine(server, body) {
         case "voted": {
             const mine = tok[3] === "x" ? null : Number(tok[3]);
             const op = takeVoteOp(scope, (o) => o.kind === "vote" && o.id === id && o.value === mine);
-            if (d.qs[id]) Object.assign(d.qs[id], { mine, counts: parseCounts(tok[4]) });
+            if (d.qs[id]) Object.assign(d.qs[id], { mine, counts: parseCounts(tok[4]), countedAt: Date.now() });
             if (op && openVote?.scope === scope && openVote.id === id) setVoteStatus(mine === null ? "✓ Vote taken back." : "✓ Vote counted.");
             break;
         }
         case "vclosed":
             takeVoteOp(scope, (o) => o.kind === "vclose" && o.id === id);
-            if (d.qs[id]) Object.assign(d.qs[id], { open: false, counts: parseCounts(tok[3]) });
+            if (d.qs[id]) Object.assign(d.qs[id], { open: false, counts: parseCounts(tok[3]), countedAt: Date.now() });
             if (openVote?.scope === scope && openVote.id === id) setVoteStatus("✓ Voting closed.");
             break;
         case "vdropped":
@@ -2404,9 +2407,7 @@ function showVoteView(chatKey, scope, id, { push = true, replace = false } = {})
                 return o;
             }));
         voteTopicSelect.value = "0";
-    } else if (ready && Date.now() - (voteStore[scope]?.listedAt || 0) > VOTES_REFETCH_MS) {
-        queueVotesFetch(scope);
-    }
+    } else refreshOpenVote();
     renderVoteView();
     if (id === null) voteTextInput.focus();
 }
@@ -2463,6 +2464,7 @@ function renderVoteView() {
         summary += q.open ? ". Everyone sees the totals, not who voted what." : ". Final result.";
     }
     $("vote-summary").textContent = summary;
+    renderVoteAge();
     const isOwner = !!q && q.owner === myNodeNum;
     const idle = ready && mineOps.length === 0;
     $("vote-takeback").hidden = !q || !q.open || q.mine === null;
@@ -2471,6 +2473,33 @@ function renderVoteView() {
     $("vote-close").disabled = !idle;
     $("vote-delete").hidden = !isOwner;
     $("vote-delete").disabled = !idle;
+}
+
+// How far the totals on screen can be trusted: other people's votes only show after a reload.
+function renderVoteAge() {
+    if (!openVote || openVote.id === null) return;
+    const { scope, id } = openVote;
+    const d = voteStore[scope];
+    const listedAt = d?.listedAt || 0;
+    const countedAt = Math.max(listedAt, d?.qs[id]?.countedAt || 0);
+    const asked = votesAskedAt.get(scope) || 0;
+    const queued = listOutbox.some((e) => e.votes && e.scope === scope);
+    const age = countedAt ? `Totals from ${timeAgo(Math.floor(countedAt / 1000))}.` : "Other people's votes not loaded yet.";
+    const unanswered = asked > listedAt;
+    const out = $("vote-age");
+    out.textContent = !ready ? `${age} Not connected.`
+        : queued || (unanswered && Date.now() - asked < LISTS_WAIT_MS) ? `↻ Reloading… can take a minute. ${age}`
+        : unanswered ? `✗ The last reload got no answer. ${age} Tap ↻ to try again.`
+        : `${age} Tap ↻ for newer ones.`;
+    out.classList.toggle("error", ready && !queued && unanswered && Date.now() - asked >= LISTS_WAIT_MS);
+}
+
+setInterval(renderVoteAge, 5000);
+
+// Reloads the open question if its totals are old: when it's opened, and when we connect.
+function refreshOpenVote() {
+    if (!ready || !openVote || openVote.id === null) return;
+    if (Date.now() - (voteStore[openVote.scope]?.listedAt || 0) > VOTES_REFETCH_MS) queueVotesFetch(openVote.scope);
 }
 
 // What the new-question form holds: { text, options, kind, topic, newTopic, bytes }.
@@ -2562,7 +2591,8 @@ $("vote-cancel").addEventListener("click", () => $("vote-back").click());
 $("vote-refresh").addEventListener("click", () => {
     if (!openVote || !ready) return;
     queueVotesFetch(openVote.scope, { force: true });
-    setVoteStatus("Reloading…");
+    setVoteStatus("");
+    renderVoteAge();
 });
 
 $("vote-back").addEventListener("click", () => {
@@ -3255,6 +3285,7 @@ function handleFromRadio(msg) {
                 log(`Node list loaded. ${nodes.size} node(s).`);
                 updateStatus("Connected", "Ready.");
                 ready = true;
+                refreshOpenVote();
                 updateComposer();
                 renderChatList();
                 if (openChatKey) $("chat-title").textContent = chatTitle(openChatKey);
