@@ -78,7 +78,10 @@
 // 1.0.13: a question says how old its totals are, and whether a reload is running or got no
 // answer (it used to just keep showing the old ones). It also reloads when we connect.
 
-const APP_VERSION = "1.0.13";
+// 1.0.14: buttons that send a request are grayed out until its reply comes back (or it times
+// out). Making a list or a question goes back to the Lists or Vote menu, with the new one in it.
+
+const APP_VERSION = "1.0.14";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -128,6 +131,7 @@ const BATCH_REPEAT_WINDOW_MS = 5 * 60 * 1000;
 // `confirm` asks first, for commands that disrupt the server. Add, remove or reorder here.
 // `items` may be a function (rebuilt each time the menu opens), and an item may have an
 // `action(serverNum)` instead of `text`, or be `disabled` (shown greyed out, as a note).
+// Items with `text` (but no `confirm`), or marked `request`, wait for each other's replies.
 const SERVER_MENUS = [
     {
         label: "System",
@@ -150,7 +154,7 @@ const SERVER_MENUS = [
             const named = namedNodes();
             const list = named.map((num) => ({ label: metaFor(num).alias, action: (server) => startOtterDM(num, server) }));
             if (!named.length) list.push({ label: "No named nodes yet. Give one a private name in the Nodes tab.", disabled: true });
-            list.push({ label: "Check inbox", action: (server) => checkInbox(server, true) });
+            list.push({ label: "Check inbox", request: true, action: (server) => checkInbox(server, true) });
             return list;
         },
     },
@@ -455,7 +459,10 @@ function renderChatSubtitle() {
     $("chat-subtitle").textContent = sub;
     roomRefreshBtn.hidden = kind !== "room";
     renderRoomServerPicker(kind === "room" ? id : null);
-    roomRefreshBtn.disabled = !ready;
+    // Grayed out while a check is waiting its turn, or the server is still answering us.
+    const checking = kind === "room" && (roomCatchUp.some((e) => e.id === id) ||
+        Date.now() < (serverBusyUntil.get(roomServer(id)) || 0));
+    roomRefreshBtn.disabled = !ready || checking;
     renderCommandBar();
 }
 
@@ -484,8 +491,41 @@ function toggleMenu(menu) {
     openMenu = menu;
 }
 
+// The command a server menu last sent, until its reply is in: server num -> { text, at }. A second
+// one meanwhile would make the server drop the first one's reply.
+const serverCommands = new Map();
+
+function serverCommandWaiting(server) {
+    const c = serverCommands.get(server);
+    return c && Date.now() - c.at < SERVER_BATCH_WAIT_MS ? c.text : null;
+}
+
+function noteServerCommand(server, text) {
+    serverCommands.set(server, { text, at: Date.now() });
+    serverBusyUntil.set(server, Date.now() + SERVER_BATCH_WAIT_MS); // no fetches on top of it
+}
+
+// A text came from this server. "#" lines answer other requests (or are pushes), except the
+// ones for /inbox.
+function noteServerReply(server, body, isLast) {
+    const c = serverCommands.get(server);
+    if (!c) return;
+    if (body.startsWith("#") && !body.startsWith("#dberror") && !(c.text === "/inbox" && /^#(inbox|dm|more) /.test(body))) return;
+    c.at = Date.now();
+    if (!isLast) return;
+    serverCommands.delete(server);
+    serverBusyUntil.set(server, 0);
+    const def = SERVER_MENUS.find((d) => d.el === openMenu);
+    if (def) fillMenu(def, openMenu.querySelector(".menu-list"));
+}
+
 function fillMenu(def, list) {
-    const items = typeof def.items === "function" ? def.items() : def.items;
+    let items = typeof def.items === "function" ? def.items() : def.items;
+    const waiting = openChatKey?.startsWith("dm:") ? serverCommandWaiting(Number(openChatKey.slice(3))) : null;
+    if (waiting) {
+        items = [{ label: `Waiting for the reply to ${waiting}…`, disabled: true },
+            ...items.map((i) => ((i.text && !i.confirm) || i.request ? { ...i, disabled: true } : i))];
+    }
     list.replaceChildren(
         ...items.map((item) => {
             const itemBtn = el("button", "menu-item", item.label);
@@ -501,7 +541,7 @@ function fillMenu(def, list) {
                 if (!openChatKey) return;
                 if (item.confirm && !confirm(item.confirm)) return;
                 if (item.action) item.action(Number(openChatKey.slice(3)));
-                else sendMessage(openChatKey, item.text);
+                else if (sendMessage(openChatKey, item.text)) noteServerCommand(Number(openChatKey.slice(3)), item.text);
             });
             return itemBtn;
         })
@@ -530,7 +570,7 @@ function buildMenu(def, kind) {
     return menu;
 }
 
-for (const def of SERVER_MENUS) buildMenu(def, "server");
+for (const def of SERVER_MENUS) def.el = buildMenu(def, "server");
 
 // A tap anywhere outside the open menu, or Escape, closes it.
 document.addEventListener("click", (e) => {
@@ -857,7 +897,7 @@ function sendViaServer(key, text) {
 function checkInbox(server, manual = false) {
     if (!server || !ready) return;
     lastInboxCheck.set(server, Date.now());
-    serverBusyUntil.set(server, Date.now() + SERVER_BATCH_WAIT_MS); // no room fetch on top of it
+    noteServerCommand(server, "/inbox");
     sendHiddenText(server, "/inbox", "[otterNet]");
     if (manual) log(`[otterNet] Checking inbox on ${displayName(server)}...`);
 }
@@ -1175,6 +1215,7 @@ roomRefreshBtn.addEventListener("click", () => {
     if (Date.now() < (serverBusyUntil.get(server) || 0)) {
         log(`[Room] ${displayName(server)} is busy sending a reply; will check as soon as it's done.`);
         queueRoomFetch(id, 0);
+        renderChatSubtitle();
         return;
     }
     fetchRoom(id);
@@ -1323,6 +1364,8 @@ const listIndexIncoming = new Map(); // scope -> Map(list id -> Promise<entry>) 
 const listItemsIncoming = new Map(); // "<scope>:<id>" -> { head: Promise|null, items: Map(id -> Promise) }
 const listsAskedAt = new Map(); // scope -> ms we last sent "/lists"
 
+const listAskedAt = new Map();  // "<scope>:<list id>" -> ms we asked for it (or last got a part); gone when it's in
+
 let openList = null;            // { chatKey, scope, id } (id null = the new-list form)
 let listSettingsOpen = false;
 
@@ -1466,8 +1509,23 @@ function queueListsFetch(scope, delayMs = 0, force = false, whileMenuOpen = fals
 function queueListFetch(scope, id, delayMs = 0) {
     const list = listStore[scope]?.lists[id];
     if (list) list.fetchedAt = Date.now(); // asked; the reply sets it again
-    queueListCommand(scope, `/lget ${scope} ${id}`, null, delayMs);
+    if (queueListCommand(scope, `/lget ${scope} ${id}`, null, delayMs)) listAskedAt.set(`${scope}:${id}`, Date.now());
 }
+
+// Is this list being fetched (waiting its turn, or for the server's reply)?
+function listLoading(scope, id) {
+    return listOutbox.some((e) => e.text === `/lget ${scope} ${id}`) ||
+        Date.now() - (listAskedAt.get(`${scope}:${id}`) || 0) < LISTS_WAIT_MS;
+}
+
+setInterval(() => {
+    if (!openList || openList.id === null) return;
+    const k = `${openList.scope}:${openList.id}`;
+    if (!listAskedAt.has(k) || listLoading(openList.scope, openList.id)) return;
+    listAskedAt.delete(k);
+    setListStatus("✗ No answer to the last reload. Tap ↻ to try again.", true);
+    renderListView();
+}, 5000);
 
 // Is a change sent to this server still unanswered? A new command would make the server drop
 // its reply. (A room push arriving meanwhile clears serverBusyUntil, so that isn't enough.)
@@ -1497,6 +1555,7 @@ setInterval(() => {
         if (!m || (openList?.scope === m[1] && openList.id === Number(m[2]))) continue;
         const l = listStore[m[1]]?.lists[m[2]];
         if (l) l.fetchedAt = 0;
+        listAskedAt.delete(`${m[1]}:${m[2]}`);
         listOutbox.splice(k, 1);
     }
     const canSend = (e) => (now >= e.notBefore &&
@@ -1606,6 +1665,7 @@ function handleListLine(server, body) {
     }
     if (kind === "lerr") {
         const op = /^[0-9a-f]{8}$/.test(scope) ? takeListOp(scope, null) : null;
+        if (!op) listAskedAt.delete(`${scope}:${tok[2]}`); // it was about loading the list
         listOpFailed(scope, op, tok.slice(3).join(" ") || "refused");
         return true;
     }
@@ -1619,6 +1679,9 @@ function handleListLine(server, body) {
     const listId = Number(tok[2]);
     const list = d.lists[listId];
     const now = Date.now();
+    if (listAskedAt.has(`${scope}:${listId}`) && (kind === "lhead" || kind === "li" || kind === "lmore")) {
+        listAskedAt.set(`${scope}:${listId}`, now); // more to come
+    }
 
     switch (kind) {
         case "lnew": {
@@ -1628,8 +1691,7 @@ function handleListLine(server, body) {
             if (!op) queueListsFetch(scope, 3000, true); // a late reply: get the real title
             log(`[Lists] Made list ${listId} "${d.lists[listId].title}" in ${chatTitle(scopes.get(scope).chatKey)}`);
             if (openList?.scope === scope && openList.id === null) {
-                showListView(openList.chatKey, scope, listId, { replace: true });
-                setListStatus("✓ List made.");
+                backToMenu(openList.chatKey, "list", listsMenuEl); // the list of lists, with the new one
             }
             break;
         }
@@ -1698,6 +1760,8 @@ function handleListLine(server, body) {
         case "lend": {
             const k = `${scope}:${listId}`;
             const acc = listItemsIncoming.get(k);
+            listAskedAt.delete(k);
+            if (openList?.scope === scope && openList.id === listId && listStatusEl.textContent === "Reloading…") setListStatus("");
             if (!acc) { // the same "#lend" again (our ack was lost): already applied
                 log(`[Lists] "${body}" is a repeat, ignored`);
                 return true;
@@ -1718,6 +1782,7 @@ function handleListLine(server, body) {
             break;
         }
         case "lgone":
+            listAskedAt.delete(`${scope}:${listId}`);
             delete d.lists[listId];
             dropQueuedListOps(scope, listId);
             saveLists();
@@ -1831,6 +1896,20 @@ function setListStatus(text, isError = false) {
     listStatusEl.classList.toggle("error", isError);
 }
 
+// Leaves the new-list or new-question form (`kind` "list" or "vote") for its chat, with the
+// menu open.
+let menuAfterBack = null; // the menu to open once history.back() has brought the chat back
+
+function backToMenu(chatKey, kind, menuEl) {
+    if (history.state?.[kind]) {
+        menuAfterBack = menuEl;
+        history.back(); // popstate does the rest
+        return;
+    }
+    openChat(chatKey, { push: false });
+    if (openMenu !== menuEl) menuEl.querySelector(".menu-btn").click();
+}
+
 function showListView(chatKey, scope, id, { push = true, replace = false } = {}) {
     hideVoteView();
     openChatKey = chatKey;
@@ -1876,13 +1955,16 @@ function renderListView() {
         : `Loading… · in ${chatTitle(chatKey)}`;
     $("list-settings-btn").hidden = !isOwner;
     $("list-refresh").hidden = isNew;
-    $("list-refresh").disabled = !ready;
+    $("list-refresh").disabled = !ready || (!isNew && listLoading(scope, id));
 
     listSettingsForm.hidden = !(isNew || (isOwner && listSettingsOpen));
-    $("list-set-save").textContent = isNew ? "Create" : "Save";
+    // One change at a time: everything that would send another waits for the reply.
+    const ops = pendingListOps(scope, id);
+    const idle = ready && ops.length === 0;
+    $("list-set-save").textContent = !isNew ? "Save" : ops.length ? "Creating…" : "Create";
     $("list-set-delete").hidden = isNew;
-    $("list-set-save").disabled = !ready || (isNew && listOpWaiting(scope, null, "new"));
-    $("list-set-delete").disabled = !ready || (!isNew && listOpWaiting(scope, id, "drop"));
+    $("list-set-save").disabled = !idle;
+    $("list-set-delete").disabled = !idle;
     renderListSettingsBytes();
 
     listItemsEl.hidden = isNew;
@@ -1891,7 +1973,6 @@ function renderListView() {
     if (isNew) return;
 
     const items = list?.items || [];
-    const ops = pendingListOps(scope, id);
     const canAdd = !!list && (isOwner || list.mode === "open");
     const canChange = (item) => isOwner || (item.author === me && list.mode !== "locked");
     const rows = items.map((item) => {
@@ -1911,12 +1992,12 @@ function renderListView() {
             const editBtn = el("button", "icon-btn", "✎");
             editBtn.type = "button";
             editBtn.title = "Edit";
-            editBtn.disabled = !ready;
+            editBtn.disabled = !idle;
             editBtn.addEventListener("click", () => editListItem(item));
             const delBtn = el("button", "icon-btn", "✕");
             delBtn.type = "button";
             delBtn.title = "Delete";
-            delBtn.disabled = !ready;
+            delBtn.disabled = !idle;
             delBtn.addEventListener("click", () => deleteListItem(item));
             side.append(editBtn, delBtn);
             li.appendChild(side);
@@ -1944,7 +2025,8 @@ function renderListAddBytes() {
     const out = $("list-add-bytes");
     out.textContent = bytes ? `${bytes} / ${LIST_ITEM_MAX_BYTES} bytes` : "";
     out.classList.toggle("over", bytes > LIST_ITEM_MAX_BYTES);
-    listAddBtn.disabled = listAddInput.disabled || bytes === 0 || bytes > LIST_ITEM_MAX_BYTES;
+    const waiting = !!openList && pendingListOps(openList.scope, openList.id).length > 0;
+    listAddBtn.disabled = listAddInput.disabled || waiting || bytes === 0 || bytes > LIST_ITEM_MAX_BYTES;
 }
 
 function renderListSettingsBytes() {
@@ -1959,19 +2041,23 @@ listSetTitle.addEventListener("input", renderListSettingsBytes);
 
 $("list-add-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!openList || openList.id === null || !ready) return;
+    if (!openList || openList.id === null || !ready || listAddBtn.disabled) return;
     const text = listAddInput.value.trim();
     if (!text || utf8Len(text) > LIST_ITEM_MAX_BYTES) return;
     const { scope, id } = openList;
+    listAddBtn.disabled = true; // at once; renderListView keeps it so until the reply
     const payload = await encryptListText(scope, id, "I", text);
-    if (!queueListCommand(scope, `/ladd ${scope} ${id} ${payload}`, { kind: "add", listId: id, text })) return;
+    if (!queueListCommand(scope, `/ladd ${scope} ${id} ${payload}`, { kind: "add", listId: id, text })) {
+        renderListAddBytes();
+        return;
+    }
     listAddInput.value = "";
     setListStatus("");
     renderListView();
 });
 
 async function editListItem(item) {
-    if (!openList || !ready) return;
+    if (!openList || !ready || pendingListOps(openList.scope, openList.id).length) return;
     const { scope, id } = openList;
     const shown = listItemText(item.text);
     const rest = item.text.slice(shown.length); // typed fields, kept as they are
@@ -1990,7 +2076,7 @@ async function editListItem(item) {
 }
 
 function deleteListItem(item) {
-    if (!openList || !ready) return;
+    if (!openList || !ready || pendingListOps(openList.scope, openList.id).length) return;
     if (!confirm(`Delete "${listItemText(item.text)}"?`)) return;
     const { scope, id } = openList;
     queueListCommand(scope, `/ldel ${scope} ${item.id}`, { kind: "del", listId: id, itemId: item.id });
@@ -2000,7 +2086,7 @@ function deleteListItem(item) {
 
 listSettingsForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!openList || !ready) return;
+    if (!openList || !ready || $("list-set-save").disabled) return;
     const { scope, id } = openList;
     const title = listSetTitle.value.trim();
     const mode = listSetMode.value;
@@ -2012,13 +2098,14 @@ listSettingsForm.addEventListener("submit", async (e) => {
         setListStatus(`Titles are limited to ${LIST_TITLE_MAX_BYTES} bytes.`, true);
         return;
     }
+    $("list-set-save").disabled = true; // at once; renderListView keeps it so until the reply
     const payload = await encryptListText(scope, 0, "T", title);
     if (id === null) {
         if (listOpWaiting(scope, null, "new")) return; // a second tap would make a second list
         if (queueListCommand(scope, `/lnew ${scope} ${mode} ${payload}`, { kind: "new", listId: null, title, mode })) {
             setListStatus("Making the list… this can take a minute over the radio.");
-            renderListView();
         }
+        renderListView();
         return;
     }
     const list = listStore[scope]?.lists[id];
@@ -2053,7 +2140,7 @@ $("list-set-cancel").addEventListener("click", () => {
 $("list-set-delete").addEventListener("click", () => {
     if (!openList || openList.id === null || !ready) return;
     const { scope, id } = openList;
-    if (listOpWaiting(scope, id, "drop")) return;
+    if (pendingListOps(scope, id).length) return;
     const list = listStore[scope]?.lists[id];
     if (!confirm(`Delete the list "${list?.title || id}" and everything in it, for everyone?`)) return;
     dropQueuedListOps(scope, id); // no point saving changes to it first
@@ -2064,8 +2151,10 @@ $("list-set-delete").addEventListener("click", () => {
 
 $("list-refresh").addEventListener("click", () => {
     if (!openList || openList.id === null || !ready) return;
+    if (listLoading(openList.scope, openList.id)) return;
     queueListFetch(openList.scope, openList.id);
-    setListStatus("Reloading…");
+    if (listLoading(openList.scope, openList.id)) setListStatus("Reloading…");
+    renderListView();
 });
 
 $("list-back").addEventListener("click", () => {
@@ -2276,8 +2365,7 @@ function handleVoteLine(server, body) {
                 counts: Array(slots).fill(0), mine: null };
             log(`[Vote] Asked question ${id} "${op.q.text}"`);
             if (openVote?.scope === scope && openVote.id === null) {
-                showVoteView(openVote.chatKey, scope, id, { replace: true });
-                setVoteStatus("✓ Question asked. Add your own vote below.");
+                backToMenu(openVote.chatKey, "vote", voteMenuEl); // the list of questions, with the new one
             }
             break;
         }
@@ -2441,6 +2529,7 @@ function renderVoteView() {
     const mineOps = ops.filter((o) => o.id === id);
     const voting = mineOps.findLast((o) => o.kind === "vote");
     const total = q ? voteTotal(q) : 0;
+    $("vote-answers").classList.toggle("waiting", mineOps.length > 0);
     $("vote-answers").replaceChildren(...(q ? voteAnswers(q) : []).map((a) => {
         const n = q.counts?.[a.slot] || 0;
         const sending = voting?.value === a.value;
@@ -2475,6 +2564,13 @@ function renderVoteView() {
     $("vote-delete").disabled = !idle;
 }
 
+// Are this scope's questions and totals being fetched (waiting their turn, or for the reply)?
+function votesLoading(scope) {
+    const asked = votesAskedAt.get(scope) || 0;
+    return listOutbox.some((e) => e.votes && e.scope === scope) ||
+        (asked > (voteStore[scope]?.listedAt || 0) && Date.now() - asked < LISTS_WAIT_MS);
+}
+
 // How far the totals on screen can be trusted: other people's votes only show after a reload.
 function renderVoteAge() {
     if (!openVote || openVote.id === null) return;
@@ -2483,15 +2579,16 @@ function renderVoteAge() {
     const listedAt = d?.listedAt || 0;
     const countedAt = Math.max(listedAt, d?.qs[id]?.countedAt || 0);
     const asked = votesAskedAt.get(scope) || 0;
-    const queued = listOutbox.some((e) => e.votes && e.scope === scope);
+    const loading = votesLoading(scope);
+    $("vote-refresh").disabled = !ready || loading;
     const age = countedAt ? `Totals from ${timeAgo(Math.floor(countedAt / 1000))}.` : "Other people's votes not loaded yet.";
     const unanswered = asked > listedAt;
     const out = $("vote-age");
     out.textContent = !ready ? `${age} Not connected.`
-        : queued || (unanswered && Date.now() - asked < LISTS_WAIT_MS) ? `↻ Reloading… can take a minute. ${age}`
+        : loading ? `↻ Reloading… can take a minute. ${age}`
         : unanswered ? `✗ The last reload got no answer. ${age} Tap ↻ to try again.`
         : `${age} Tap ↻ for newer ones.`;
-    out.classList.toggle("error", ready && !queued && unanswered && Date.now() - asked >= LISTS_WAIT_MS);
+    out.classList.toggle("error", ready && !loading && unanswered);
 }
 
 setInterval(renderVoteAge, 5000);
@@ -2522,6 +2619,7 @@ function renderVoteForm() {
     out.classList.toggle("over", f.bytes > VOTE_TEXT_MAX_BYTES);
     const asking = pendingVoteOps(openVote.scope).some((o) => o.kind === "vnew" || o.kind === "vtopic");
     $("vote-ask").disabled = !ready || asking;
+    $("vote-ask").textContent = asking ? "Asking…" : "Ask";
 }
 
 for (const input of [voteTextInput, voteOptionsInput, voteNewTopicInput]) input.addEventListener("input", () => openVote && renderVoteForm());
@@ -2589,7 +2687,7 @@ $("vote-delete").addEventListener("click", () => {
 $("vote-cancel").addEventListener("click", () => $("vote-back").click());
 
 $("vote-refresh").addEventListener("click", () => {
-    if (!openVote || !ready) return;
+    if (!openVote || !ready || votesLoading(openVote.scope)) return;
     queueVotesFetch(openVote.scope, { force: true });
     setVoteStatus("");
     renderVoteAge();
@@ -3365,6 +3463,7 @@ function handleMeshPacket(pkt) {
                 // Mid-batch: hold room polls until the last part is in.
                 serverBusyUntil.set(pkt.from, batch.index < batch.total ? Date.now() + SERVER_BATCH_WAIT_MS : 0);
                 if (isOtterNetServer(pkt.from)) lastServerReply.set(pkt.from, Date.now());
+                if (key.startsWith("dm:")) noteServerReply(pkt.from, batch.body, batch.index === batch.total);
                 const repeat = getConversation(key).messages.some((m) =>
                     m.from === pkt.from && m.batch?.index === batch.index && m.batch?.total === batch.total &&
                     m.text === batch.body && Math.abs(m.time - time) < BATCH_REPEAT_WINDOW_MS);
@@ -3373,7 +3472,7 @@ function handleMeshPacket(pkt) {
                     break;
                 }
                 if (key.startsWith("dm:") && isOtterNetServer(pkt.from) && handleServerLine(pkt.from, batch.body, time)) break;
-            }
+            } else if (!mine && key.startsWith("dm:")) noteServerReply(pkt.from, text, true); // e.g. "PONG!"
             addMessage(key, {
                 id: pkt.id,
                 from: pkt.from,
@@ -3595,8 +3694,11 @@ $("chat-back").addEventListener("click", () => {
 window.addEventListener("popstate", (e) => {
     if (e.state?.list) showListView(e.state.chat, e.state.list.scope, e.state.list.id, { push: false });
     else if (e.state?.vote) showVoteView(e.state.chat, e.state.vote.scope, e.state.vote.id, { push: false });
-    else if (e.state?.chat) openChat(e.state.chat, { push: false });
-    else if (openChatKey) closeChat();
+    else if (e.state?.chat) {
+        openChat(e.state.chat, { push: false });
+        if (menuAfterBack && openMenu !== menuAfterBack) menuAfterBack.querySelector(".menu-btn").click();
+    } else if (openChatKey) closeChat();
+    menuAfterBack = null;
 });
 history.replaceState(null, "");
 

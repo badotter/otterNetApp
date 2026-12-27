@@ -769,6 +769,17 @@ canvas.qr {
     color: #fff;
 }
 
+/* Grayed out while a request is on its way (or not connected). */
+.btn:disabled,
+.icon-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+#vote-answers.waiting {
+    opacity: 0.6;
+}
+
 .btn.primary {
     background-color: #03dac6;
     color: #000;
