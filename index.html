@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.0.17">
+    <meta name="version" content="1.0.18">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -37,7 +37,7 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.0.17</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.0.18</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
@@ -114,6 +114,52 @@
                         <button id="list-add-btn" type="submit" disabled>Add</button>
                     </form>
                     <div id="list-add-bytes" class="hint"></div>
+                </div>
+
+                <!-- A room's or channel's Calendar or For Sale page, and its new/edit form -->
+                <div id="board-view" hidden>
+                    <div class="chat-header">
+                        <button id="board-back" class="icon-btn" type="button" aria-label="Back">&#8592;</button>
+                        <div class="chat-title">
+                            <div id="board-title"></div>
+                            <div id="board-subtitle" class="sub"></div>
+                        </div>
+                        <button id="board-refresh" class="icon-btn" type="button" aria-label="Reload" title="Reload">&#8635;</button>
+                    </div>
+                    <div id="board-status" class="key-status" role="status"></div>
+                    <form id="board-form" class="node-form list-settings" autocomplete="off" novalidate hidden>
+                        <label><span id="board-text-label"></span>
+                            <input type="text" id="board-text">
+                        </label>
+                        <div id="board-cal-fields">
+                            <div class="board-pair">
+                                <label>Date <input type="date" id="board-date"></label>
+                                <label>Time <input type="time" id="board-time"></label>
+                            </div>
+                            <label>Location
+                                <input type="text" id="board-place" placeholder="e.g. Grange hall">
+                            </label>
+                        </div>
+                        <div id="board-sale-fields">
+                            <label>Category
+                                <select id="board-category"></select>
+                            </label>
+                            <div class="board-pair">
+                                <label>Price for each, in $ (0 = free) <input type="text" id="board-price" inputmode="decimal" placeholder="e.g. 2.50"></label>
+                                <label>How many <input type="text" id="board-quantity" inputmode="numeric"></label>
+                            </div>
+                        </div>
+                        <div class="buttons">
+                            <button type="submit" id="board-save" class="btn primary">Save</button>
+                            <button type="button" id="board-cancel" class="btn">Cancel</button>
+                        </div>
+                        <div id="board-bytes" class="hint"></div>
+                    </form>
+                    <div id="board-page">
+                        <button type="button" id="board-add" class="btn primary"></button>
+                        <p id="board-age" class="hint"></p>
+                        <ul id="board-items" class="list"></ul>
+                    </div>
                 </div>
 
                 <!-- One question (from a room's or channel's Vote menu), or the new-question form -->

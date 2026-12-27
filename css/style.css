@@ -532,6 +532,78 @@ h1 .version {
     color: #ff8a9a;
 }
 
+/* ---------- Calendar and For Sale ---------- */
+
+#board-page {
+    padding-top: 8px;
+}
+
+#board-items {
+    max-height: calc(100vh - 290px);
+    overflow-y: auto;
+}
+
+.board-heading {
+    padding: 14px 8px 4px;
+    color: #03dac6;
+    font-weight: bold;
+}
+
+.board-item {
+    cursor: default;
+    align-items: flex-start;
+}
+
+.board-item .row-title,
+.board-item .row-sub {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.board-item .row-main .btn {
+    margin-top: 8px;
+}
+
+.board-item .icon-btn {
+    font-size: 1.4em;
+    padding: 4px 8px;
+}
+
+.board-item.pending,
+.board-item.past {
+    opacity: 0.55;
+}
+
+.board-pair {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+}
+
+.board-pair label {
+    flex: 1;
+    min-width: 0;
+}
+
+#board-date,
+#board-time {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    padding: 8px;
+    font: inherit;
+    color: #fff;
+    color-scheme: dark;
+    background: #222;
+    border: 1px solid #444;
+    border-radius: 6px;
+}
+
+#board-bytes {
+    text-align: right;
+    min-height: 1.2em;
+}
+
 /* ---------- Votes ---------- */
 
 .vote-menu .menu-list {

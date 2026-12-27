@@ -91,7 +91,10 @@
 // 1.0.17: delegates are set once and count in every room and channel you share with them. A topic
 // with the same name is the same topic everywhere. Needs Pico 1.2.27.
 
-const APP_VERSION = "1.0.17";
+// 1.0.18: Calendar and For Sale, next to Lists in every room and channel. Every event and every
+// item for sale has a button to message the person who put it there. No Pico change needed.
+
+const APP_VERSION = "1.0.18";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -419,6 +422,7 @@ function openChat(key, { push = true } = {}) {
     openChatKey = key;
     hideListView();
     hideVoteView();
+    hideBoard();
     switchTab("chats");
     chatListView.hidden = true;
     chatView.hidden = false;
@@ -442,6 +446,7 @@ function closeChat() {
     openChatKey = null;
     hideListView();
     hideVoteView();
+    hideBoard();
     chatView.hidden = true;
     chatListView.hidden = false;
     renderChatList();
@@ -685,6 +690,7 @@ function updateComposer() {
     sendBtn.disabled = !ready || bytes === 0 || bytes > limit;
     renderCommandBar();
     renderListView(); // connect/disconnect enables or disables its buttons too
+    renderBoard();
     renderVoteView();
 }
 
@@ -1353,7 +1359,8 @@ const LISTS_REFETCH_MS = 2 * 60 * 1000;  // opening the Lists menu reloads the i
 // A change with no answer by then has failed. Shorter than SERVER_BATCH_WAIT_MS, so the next
 // change is never sent while this one could still be matched to its reply.
 const LIST_REPLY_TIMEOUT_MS = 55 * 1000;
-// Reserved for typed items (price, dates...): text, then fields after this character.
+// Items can have fields (price, date...): text, then each field after this character. Calendar and
+// For Sale use them.
 const LIST_FIELD_SEP = "\u001f";
 const LIST_MODES = {
     open: "anyone can add",
@@ -1377,6 +1384,7 @@ const listsAskedAt = new Map(); // scope -> ms we last sent "/lists"
 const listAskedAt = new Map();  // "<scope>:<list id>" -> ms we asked for it (or last got a part); gone when it's in
 
 let openList = null;            // { chatKey, scope, id } (id null = the new-list form)
+let openBoard = null;           // { chatKey, scope, type, form }, see "Calendar and For Sale"
 let listSettingsOpen = false;
 
 const listView = $("list-view");
@@ -1564,6 +1572,7 @@ setInterval(() => {
         const m = /^\/lget (\S+) (\d+)$/.exec(listOutbox[k].text);
         if (!m || (openList?.scope === m[1] && openList.id === Number(m[2]))) continue;
         const l = listStore[m[1]]?.lists[m[2]];
+        if (openBoard?.scope === m[1] && l && boardType(l) === openBoard.type) continue;
         if (l) l.fetchedAt = 0;
         listAskedAt.delete(`${m[1]}:${m[2]}`);
         listOutbox.splice(k, 1);
@@ -1624,6 +1633,10 @@ function listOpFailed(scope, op, why) {
     if (openList?.scope === scope) {
         setListStatus(`✗ ${what} failed: ${why}`, true);
         renderListView();
+    }
+    if (openBoard?.scope === scope) {
+        if (op?.board) setBoardStatus(`✗ ${op.kind === "new" ? LIST_OP_NAMES.add : what} failed: ${why}`, true);
+        renderBoard();
     }
 }
 
@@ -1699,7 +1712,8 @@ function handleListLine(server, body) {
             d.lists[listId] = { id: listId, owner: me, mode: op?.mode || "open", rev: 0, itemsRev: 0, count: 0,
                 title: op?.title || "(untitled)", items: [], fetchedAt: now };
             if (!op) queueListsFetch(scope, 3000, true); // a late reply: get the real title
-            log(`[Lists] Made list ${listId} "${d.lists[listId].title}" in ${chatTitle(scopes.get(scope).chatKey)}`);
+            log(`[Lists] Made list ${listId} "${listItemText(d.lists[listId].title)}" in ${chatTitle(scopes.get(scope).chatKey)}`);
+            if (op?.board) queueBoardAdd(scope, op.board, listId, op.firstItem); // a new calendar: now the event
             if (openList?.scope === scope && openList.id === null) {
                 backToMenu(openList.chatKey, "list", listsMenuEl); // the list of lists, with the new one
             }
@@ -1740,6 +1754,10 @@ function handleListLine(server, body) {
                     (Number(tok[2]) < Number(tok[3]) ? ` (newest ${tok[2]} of ${tok[3]})` : ""));
                 refreshListsMenu();
                 if (openList?.scope === scope) renderListView();
+                if (openBoard?.scope === scope) {
+                    loadBoardItems();
+                    renderBoard();
+                }
             });
             break;
         }
@@ -1785,9 +1803,10 @@ function handleListLine(server, body) {
                 l.rev = l.itemsRev = Number(tok[3]);
                 l.fetchedAt = Date.now();
                 saveLists();
-                log(`[Lists] "${l.title}": ${l.count} item(s)`);
+                log(`[Lists] "${listItemText(l.title)}": ${l.count} item(s)`);
                 refreshListsMenu();
                 if (openList?.scope === scope && openList.id === listId) renderListView();
+                if (openBoard?.scope === scope) renderBoard();
             });
             break;
         }
@@ -1809,6 +1828,7 @@ function handleListLine(server, body) {
                 list.count = list.items.length;
                 noteListRev(scope, list, Number(tok[4]));
             } else queueListFetch(scope, listId, 3000); // a late reply: get the item itself
+            if (op?.board) boardSaved(scope, op);
             break;
         }
         case "ledited": {
@@ -1817,6 +1837,7 @@ function handleListLine(server, body) {
             if (item && op) Object.assign(item, { text: op.text, editor: me, time: Math.floor(now / 1000) });
             if (list && op) noteListRev(scope, list, Number(tok[4]));
             else queueListFetch(scope, listId, 3000);
+            if (op?.board) boardSaved(scope, op);
             break;
         }
         case "ldeleted": {
@@ -1849,6 +1870,7 @@ function handleListLine(server, body) {
     saveLists();
     refreshListsMenu();
     if (openList?.scope === scope) renderListView();
+    if (openBoard?.scope === scope) renderBoard();
     return true;
 }
 
@@ -1865,7 +1887,7 @@ function listsMenuItems(chatKey) {
         return [{ label: "Working out this chat's lists…", disabled: true }];
     }
     const d = listStore[scope];
-    const lists = Object.values(d?.lists || {}).sort((a, b) => a.title.localeCompare(b.title));
+    const lists = Object.values(d?.lists || {}).filter((l) => !boardType(l)).sort((a, b) => a.title.localeCompare(b.title));
     const items = lists.map((l) => (listOpWaiting(scope, l.id, "drop")
         ? { label: `🗑 ${l.title}: deleting…`, disabled: true }
         : { label: `📋 ${l.title} (${l.count ?? l.items.length})${l.dropFailed ? " ⚠ not deleted" : ""}`,
@@ -1922,6 +1944,7 @@ function backToMenu(chatKey, kind, menuEl) {
 
 function showListView(chatKey, scope, id, { push = true, replace = false } = {}) {
     hideVoteView();
+    hideBoard();
     openChatKey = chatKey;
     openList = { chatKey, scope, id };
     listSettingsOpen = id === null;
@@ -2171,6 +2194,394 @@ $("list-back").addEventListener("click", () => {
     if (!openList) return;
     if (history.state?.list) history.back();
     else openChat(openList.chatKey, { push: false });
+});
+
+// ---------- Calendar and For Sale ----------
+// Two pages in every room and channel, each kept as a shared list ("Shared Lists" in the spec) with
+// extra fields in its items. The list's title says which it is, and it's made when the first item
+// is added. If two people did that at the same time, there are two lists: the page shows both as
+// one. The contact person or seller is the node that added the item, which the server vouches for.
+
+const BOARDS = {
+    // Item: text, start (minutes since 1970, base 36), location
+    cal: { icon: "📅", label: "Calendar", add: "＋ New event", formTitle: "Event", textLabel: "What",
+        placeholder: "e.g. Potluck dinner", empty: "No events yet.", contact: "Contact" },
+    // Item: text, date listed (as start), category, price for each, quantity
+    sale: { icon: "🏷", label: "For Sale", add: "＋ Sell something", formTitle: "For sale", textLabel: "What are you selling?",
+        placeholder: "e.g. Tomato seedlings", empty: "Nothing for sale yet.", contact: "Seller" },
+};
+// The codes are saved in items: don't reuse or change them, only add new ones.
+const SALE_CATEGORIES = { f: "Food", g: "Garden & animals", h: "Home & furniture", t: "Tools", e: "Electronics",
+    c: "Clothing", v: "Vehicles", s: "Services", o: "Other" };
+const EVENT_PAST_MS = 3 * 60 * 60 * 1000; // an event moves to "Past" this long after it starts
+
+const boardView = $("board-view");
+const boardForm = $("board-form");
+let boardFlash = ""; // status to show on the page the form goes back to
+
+$("board-category").replaceChildren(...[["", "Choose…"], ...Object.entries(SALE_CATEGORIES)].map(([code, name]) => {
+    const o = el("option", "", name);
+    o.value = code;
+    return o;
+}));
+
+// "cal", "sale", or null for an ordinary list.
+function boardType(list) {
+    const type = list.title?.split(LIST_FIELD_SEP)[1];
+    return type && Object.hasOwn(BOARDS, type) ? type : null;
+}
+
+const boardLists = (scope, type) => Object.values(listStore[scope]?.lists || {})
+    .filter((l) => boardType(l) === type).sort((a, b) => a.id - b.id);
+
+// Changes to this page not yet answered (queued or sent).
+function pendingBoardOps(scope, type) {
+    const queued = listOutbox.filter((e) => e.scope === scope && e.op).map((e) => e.op);
+    return [...(listPending.get(scope) || []), ...queued].filter((o) => o.board === type);
+}
+
+// An item's text as an object: { name, when (ms), place } or { name, when, category, price, quantity }.
+function readBoardItem(type, text) {
+    const [name, when, ...rest] = text.split(LIST_FIELD_SEP);
+    const item = { name, when: parseInt(when, 36) * 60000 };
+    if (type === "cal") return { ...item, place: rest[0] || "" };
+    return { ...item, category: Object.hasOwn(SALE_CATEGORIES, rest[0]) ? rest[0] : "o", price: Number(rest[1]), quantity: Number(rest[2]) };
+}
+
+const packMinutes = (ms) => Math.floor(ms / 60000).toString(36);
+
+function boardDate(ms, withTime) {
+    if (!Number.isFinite(ms)) return "no date";
+    const d = new Date(ms);
+    const year = d.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" };
+    const day = d.toLocaleDateString([], { ...(withTime ? { weekday: "short" } : {}), month: "short", day: "numeric", ...year });
+    return withTime ? `${day}, ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : day;
+}
+
+const priceText = (n) => (!Number.isFinite(n) ? "no price" : n === 0 ? "Free" : `$${n.toFixed(2)} each`);
+
+// ----- The page -----
+
+function setBoardStatus(text, isError = false) {
+    $("board-status").textContent = text;
+    $("board-status").classList.toggle("error", isError);
+}
+
+// `form`: undefined = the page, 0 = a new item, else the id of the item to edit. `scope` is null
+// for a channel whose key the app doesn't have yet.
+function showBoard(chatKey, scope, type, form, { push = true } = {}) {
+    hideListView();
+    hideVoteView();
+    openChatKey = chatKey;
+    openBoard = { chatKey, scope, type, form };
+    if (scope) knownScope(chatKey);
+    switchTab("chats");
+    chatListView.hidden = true;
+    chatView.hidden = true;
+    boardView.hidden = false;
+    setBoardStatus(boardFlash);
+    boardFlash = "";
+    if (push) history.pushState({ chat: chatKey, board: { scope, type, form } }, "");
+    if (form !== undefined) fillBoardForm();
+    renderBoard();
+    refreshBoard();
+    if (form === 0) $("board-text").focus();
+}
+
+function hideBoard() {
+    openBoard = null;
+    boardView.hidden = true;
+}
+
+// Reloads the page if it's old: when it's opened, and when we connect. The index of lists comes
+// first (short); items only if they changed.
+function refreshBoard() {
+    if (!ready || !openBoard?.scope) return;
+    const { scope } = openBoard;
+    if (Date.now() - (listStore[scope]?.listedAt || 0) > LISTS_REFETCH_MS) queueListsFetch(scope);
+    else loadBoardItems();
+    renderBoard();
+}
+
+const boardListOld = (l) => l.itemsRev === undefined || l.itemsRev !== l.rev;
+
+function loadBoardItems() {
+    const { scope, type } = openBoard;
+    for (const l of boardLists(scope, type)) if (boardListOld(l) && !listLoading(scope, l.id)) queueListFetch(scope, l.id);
+}
+
+function boardLoading(scope, type) {
+    const asked = listsAskedAt.get(scope) || 0;
+    return listOutbox.some((e) => e.text === `/lists ${scope}`) ||
+        (asked > (listStore[scope]?.listedAt || 0) && Date.now() - asked < LISTS_WAIT_MS) ||
+        boardLists(scope, type).some((l) => boardListOld(l) && listLoading(scope, l.id));
+}
+
+function renderBoard() {
+    if (!openBoard) return;
+    const { chatKey, scope, type, form } = openBoard;
+    const board = BOARDS[type];
+    const isForm = form !== undefined;
+    $("board-title").textContent = `${board.icon} ${isForm ? board.formTitle : board.label}`;
+    $("board-subtitle").textContent = `in ${chatTitle(chatKey)}`;
+    boardForm.hidden = !isForm;
+    $("board-page").hidden = isForm;
+    $("board-refresh").hidden = isForm;
+    const listedAt = listStore[scope]?.listedAt || 0;
+    const ops = scope ? pendingBoardOps(scope, type) : [];
+    const idle = ready && !!scope && listedAt > 0 && ops.length === 0;
+    if (isForm) {
+        const saving = ops.some((o) => o.kind !== "del");
+        $("board-save").textContent = saving ? "Saving…" : form ? "Save" : "Add";
+        $("board-save").disabled = !idle;
+        renderBoardBytes();
+        return;
+    }
+    const loading = !!scope && boardLoading(scope, type);
+    const lists = scope ? boardLists(scope, type) : [];
+    const unanswered = (listsAskedAt.get(scope) || 0) > listedAt || lists.some(boardListOld);
+    const age = listedAt ? `Updated ${timeAgo(Math.floor(listedAt / 1000))}.` : "Not loaded yet.";
+    $("board-add").textContent = board.add;
+    $("board-add").disabled = !idle;
+    $("board-refresh").disabled = !ready || !scope || loading;
+    $("board-age").textContent = !scope ? "Connect to the radio once, so the app learns this channel's key."
+        : !ready ? `${age} Not connected.`
+        : loading ? `↻ Loading… can take a minute. ${age}`
+        : unanswered ? `✗ The last reload got no answer. ${age} Tap ↻ to try again.` : age;
+
+    const items = lists.flatMap((l) => l.items.map((item) => {
+        const edit = ops.findLast((o) => o.kind === "edit" && o.itemId === item.id);
+        const state = edit ? "saving…" : ops.some((o) => o.kind === "del" && o.itemId === item.id) ? "deleting…" : "";
+        const canChange = l.owner === myNodeNum || (item.author === myNodeNum && l.mode !== "locked");
+        return { ...readBoardItem(type, edit ? edit.text : item.text), id: item.id, listId: l.id, author: item.author, canChange, state };
+    }));
+    const rows = [];
+    const section = (heading, some, past = false) => {
+        if (!some.length) return;
+        if (heading) rows.push(el("li", "board-heading", heading));
+        rows.push(...some.map((item) => boardRow(type, item, idle, past)));
+    };
+    if (type === "cal") {
+        const isPast = (e) => e.when < Date.now() - EVENT_PAST_MS;
+        section("", items.filter((e) => !isPast(e)).sort((a, b) => a.when - b.when));
+        section("Past", items.filter(isPast).sort((a, b) => b.when - a.when), true);
+    } else {
+        for (const [code, name] of Object.entries(SALE_CATEGORIES)) {
+            const some = items.filter((x) => x.category === code).sort((a, b) => b.when - a.when);
+            section(`${name} (${some.length})`, some);
+        }
+    }
+    if (!rows.length && listedAt && !lists.some(boardListOld)) rows.push(el("li", "hint", board.empty));
+    $("board-items").replaceChildren(...rows);
+}
+
+function boardRow(type, item, idle, past) {
+    const li = el("li", `row board-item${item.state ? " pending" : ""}${past ? " past" : ""}`);
+    const main = el("div", "row-main");
+    main.appendChild(el("div", "row-title", item.name));
+    if (type === "cal") {
+        main.appendChild(el("div", "row-sub", `🕒 ${boardDate(item.when, true)}`));
+        if (item.place) main.appendChild(el("div", "row-sub", `📍 ${item.place}`));
+    } else {
+        const left = !Number.isFinite(item.quantity) ? "" : item.quantity === 0 ? " · sold out" : ` · ${item.quantity} available`;
+        main.appendChild(el("div", "row-sub", `${priceText(item.price)}${left} · listed ${boardDate(item.when, false)}`));
+    }
+    const mine = item.author === myNodeNum;
+    main.appendChild(el("div", "row-sub", `${BOARDS[type].contact}: ${mine ? "you" : displayName(item.author)}${item.state ? ` · ${item.state}` : ""}`));
+    if (!mine) {
+        const message = el("button", "btn", `💬 Message ${displayName(item.author)}`);
+        message.type = "button";
+        message.addEventListener("click", () => openChat(`dm:${item.author}`));
+        main.appendChild(message);
+    }
+    li.appendChild(main);
+    if (item.canChange && !item.state) {
+        const side = el("div", "row-side");
+        const button = (icon, title, action) => {
+            const b = el("button", "icon-btn", icon);
+            b.type = "button";
+            b.title = title;
+            b.disabled = !idle;
+            b.addEventListener("click", action);
+            side.appendChild(b);
+        };
+        button("✎", "Edit", () => openBoard && showBoard(openBoard.chatKey, openBoard.scope, type, item.id));
+        button("✕", "Delete", () => deleteBoardItem(item));
+        li.appendChild(side);
+    }
+    return li;
+}
+
+setInterval(() => {
+    if (openBoard?.form === undefined) renderBoard(); // how old it is, and events that are over
+}, 5000);
+
+// ----- The form -----
+
+// The item being edited: { list, item }, or null (a new one, or it's gone).
+function boardFormItem() {
+    const { scope, type, form } = openBoard;
+    for (const list of boardLists(scope, type)) {
+        const item = list.items.find((x) => x.id === form);
+        if (item) return { list, item };
+    }
+    return null;
+}
+
+function fillBoardForm() {
+    const { type } = openBoard;
+    const old = boardFormItem();
+    const v = old ? readBoardItem(type, old.item.text) : null;
+    const two = (n) => String(n).padStart(2, "0");
+    const d = v && Number.isFinite(v.when) ? new Date(v.when) : null;
+    $("board-cal-fields").hidden = type !== "cal";
+    $("board-sale-fields").hidden = type !== "sale";
+    $("board-text-label").textContent = BOARDS[type].textLabel;
+    $("board-text").placeholder = BOARDS[type].placeholder;
+    $("board-text").value = v?.name || "";
+    $("board-date").value = d ? `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}` : "";
+    $("board-time").value = d ? `${two(d.getHours())}:${two(d.getMinutes())}` : "";
+    $("board-place").value = v?.place || "";
+    $("board-category").value = v?.category || "";
+    $("board-price").value = Number.isFinite(v?.price) ? String(v.price) : "";
+    $("board-quantity").value = Number.isFinite(v?.quantity) ? String(v.quantity) : "1";
+}
+
+// What the form holds: { text (packed, for saving), bytes, problem }.
+function readBoardForm() {
+    const { type } = openBoard;
+    const clean = (id) => $(id).value.replaceAll(LIST_FIELD_SEP, " ").trim();
+    const name = clean("board-text");
+    let fields;
+    let problem = "";
+    if (type === "cal") {
+        const start = new Date(`${$("board-date").value}T${$("board-time").value}`).getTime();
+        const place = clean("board-place");
+        problem = !Number.isFinite(start) ? "Choose a date and a time." : !place ? "Fill in the location." : "";
+        fields = [Number.isFinite(start) ? packMinutes(start) : "", place];
+    } else {
+        const category = $("board-category").value;
+        const price = clean("board-price").replace("$", "").trim().replace(",", ".");
+        const quantity = clean("board-quantity");
+        problem = !category ? "Choose a category."
+            : !/^\d{1,6}(\.\d{1,2})?$/.test(price) ? "Fill in the price for each, like 5 or 2.50 (0 = free)."
+            : !/^\d{1,4}$/.test(quantity) ? "Fill in how many there are, as a whole number." : "";
+        // The date listed stays the same when it's edited.
+        const old = boardFormItem();
+        const listed = old ? readBoardItem(type, old.item.text).when : NaN;
+        fields = [packMinutes(Number.isFinite(listed) ? listed : Date.now()), category, String(Number(price)), String(Number(quantity))];
+    }
+    const text = [name, ...fields].join(LIST_FIELD_SEP);
+    const bytes = utf8Len(text);
+    if (!name) problem = "Fill in what it is.";
+    else if (!problem && bytes > LIST_ITEM_MAX_BYTES) problem = `Too long by ${bytes - LIST_ITEM_MAX_BYTES} characters. Shorten it a bit.`;
+    return { text, bytes, problem };
+}
+
+function renderBoardBytes() {
+    const { bytes } = readBoardForm();
+    const out = $("board-bytes");
+    out.textContent = $("board-text").value ? `${bytes} / ${LIST_ITEM_MAX_BYTES} bytes, all fields together` : "";
+    out.classList.toggle("over", bytes > LIST_ITEM_MAX_BYTES);
+}
+
+boardForm.addEventListener("input", () => openBoard && renderBoardBytes());
+
+boardForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (openBoard?.form === undefined || !ready || $("board-save").disabled) return;
+    const { scope, type, form } = openBoard;
+    const { text, problem } = readBoardForm();
+    if (problem) {
+        setBoardStatus(problem, true);
+        return;
+    }
+    const old = boardFormItem();
+    if (form && !old) {
+        setBoardStatus("This has been deleted meanwhile.", true);
+        return;
+    }
+    if (old?.item.text === text) {
+        $("board-back").click();
+        return;
+    }
+    $("board-save").disabled = true; // at once; renderBoard keeps it so until the reply
+    setBoardStatus("Saving… this can take a minute over the radio.");
+    const list = boardLists(scope, type)[0];
+    let queued = true;
+    if (old) {
+        const payload = await encryptListText(scope, old.list.id, "I", text);
+        queued = queueListCommand(scope, `/ledit ${scope} ${old.item.id} ${payload}`,
+            { kind: "edit", board: type, listId: old.list.id, itemId: old.item.id, text });
+    } else if (list) queued = await queueBoardAdd(scope, type, list.id, text);
+    else {
+        // The first one here: the list first, then the item goes in it (see "lnew").
+        const title = BOARDS[type].label + LIST_FIELD_SEP + type;
+        const payload = await encryptListText(scope, 0, "T", title);
+        queued = queueListCommand(scope, `/lnew ${scope} open ${payload}`,
+            { kind: "new", board: type, listId: null, title, mode: "open", firstItem: text });
+    }
+    if (!queued) setBoardStatus("No otterNet server known yet.", true);
+    renderBoard();
+});
+
+async function queueBoardAdd(scope, type, listId, text) {
+    const payload = await encryptListText(scope, listId, "I", text);
+    const queued = queueListCommand(scope, `/ladd ${scope} ${listId} ${payload}`, { kind: "add", board: type, listId, text });
+    renderBoard();
+    return queued;
+}
+
+// The server has saved an item: leave the form for the page, which shows it.
+function boardSaved(scope, op) {
+    if (openBoard?.scope !== scope || openBoard.type !== op.board || openBoard.form === undefined) return;
+    boardFlash = op.kind === "add" ? "✓ Added." : "✓ Saved.";
+    $("board-back").click();
+}
+
+function deleteBoardItem(item) {
+    if (!openBoard || !ready) return;
+    const { scope, type } = openBoard;
+    if (pendingBoardOps(scope, type).length || !confirm(`Delete "${item.name}"?`)) return;
+    queueListCommand(scope, `/ldel ${scope} ${item.id}`, { kind: "del", board: type, listId: item.listId, itemId: item.id });
+    setBoardStatus("");
+    renderBoard();
+}
+
+// ----- Buttons -----
+
+// In the command bar, next to the Lists menu.
+for (const [type, board] of Object.entries(BOARDS)) {
+    const box = el("div", "menu");
+    box.dataset.kind = "lists";
+    const btn = el("button", "chip menu-btn", board.label);
+    btn.type = "button";
+    btn.addEventListener("click", async () => {
+        const chatKey = openChatKey;
+        const scope = await chatScope(chatKey);
+        if (openChatKey === chatKey && !chatView.hidden) showBoard(chatKey, scope, type);
+    });
+    box.appendChild(btn);
+    commandBar.appendChild(box);
+}
+
+$("board-add").addEventListener("click", () => openBoard && showBoard(openBoard.chatKey, openBoard.scope, openBoard.type, 0));
+
+$("board-refresh").addEventListener("click", () => {
+    if (!openBoard?.scope || !ready || boardLoading(openBoard.scope, openBoard.type)) return;
+    setBoardStatus("");
+    queueListsFetch(openBoard.scope, 0, true);
+    renderBoard();
+});
+
+$("board-cancel").addEventListener("click", () => $("board-back").click());
+
+$("board-back").addEventListener("click", () => {
+    if (!openBoard) return;
+    const { chatKey, scope, type, form } = openBoard;
+    if (history.state?.board) history.back();
+    else if (form !== undefined) showBoard(chatKey, scope, type, undefined, { push: false });
+    else openChat(chatKey, { push: false });
 });
 
 // ---------- Votes (questions stored on a server, scoped to a room or a channel) ----------
@@ -2568,6 +2979,7 @@ function setVoteStatus(text, isError = false) {
 
 function showVoteView(chatKey, scope, id, { push = true, replace = false } = {}) {
     hideListView();
+    hideBoard();
     openChatKey = chatKey;
     openVote = { chatKey, scope, id };
     switchTab("chats");
@@ -3574,6 +3986,7 @@ function handleFromRadio(msg) {
                 updateStatus("Connected", "Ready.");
                 ready = true;
                 refreshOpenVote();
+                refreshBoard();
                 updateComposer();
                 renderChatList();
                 if (openChatKey) $("chat-title").textContent = chatTitle(openChatKey);
@@ -3883,6 +4296,7 @@ $("chat-back").addEventListener("click", () => {
 });
 window.addEventListener("popstate", (e) => {
     if (e.state?.list) showListView(e.state.chat, e.state.list.scope, e.state.list.id, { push: false });
+    else if (e.state?.board) showBoard(e.state.chat, e.state.board.scope, e.state.board.type, e.state.board.form, { push: false });
     else if (e.state?.vote) showVoteView(e.state.chat, e.state.vote.scope, e.state.vote.id, { push: false });
     else if (e.state?.chat) {
         openChat(e.state.chat, { push: false });
