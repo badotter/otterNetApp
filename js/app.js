@@ -97,7 +97,13 @@
 // 1.0.19: the Lists menu is now "Other", after Vote, and For Sale is now "Trade". Menus near the
 // right edge open further left, to stay on the screen.
 
-const APP_VERSION = "1.0.19";
+// 1.0.20: Trade has two buttons: "Lose Something" (to sell) and "Find Something" (to buy).
+
+// 1.0.21: a connection error at the top of the page goes away on the next try.
+
+// 1.0.22: it also goes away by itself after 10 seconds, and isn't shown if we are connected.
+
+const APP_VERSION = "1.0.22";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -265,13 +271,25 @@ function log(msg) {
     outputLog.scrollTop = outputLog.scrollHeight;
 }
 
+let statusErrorEl; // the last status error in the red box at the top
+
+function clearStatusError() {
+    if (!statusErrorEl) return;
+    const box = statusErrorEl.parentElement;
+    statusErrorEl.remove();
+    statusErrorEl = null;
+    if (box && !box.children.length) box.hidden = true;
+}
+
 const updateStatus = (status, message = "") => {
     statusEl.textContent = status === "Disconnected" ? "Connect to Heltec" : status;
     if (status === "Connected") statusEl.className = "status-badge connected";
     else if (status === "Disconnected" || status === "Error") statusEl.className = "status-badge disconnected";
     else statusEl.className = "status-badge";
     if (message) log(`[Status] ${message}`);
-    if (status === "Error" && message && window.otterShowError) window.otterShowError(message);
+    // A failed connection is old news once we try again. Other errors in the box stay.
+    if (["Connecting...", "Connected", "Error"].includes(status)) clearStatusError();
+    if (status === "Error" && message && window.otterShowError) statusErrorEl = window.otterShowError(message);
 };
 
 const nodeId = (num) => "!" + (num >>> 0).toString(16).padStart(8, "0");
@@ -2219,10 +2237,15 @@ const BOARDS = {
     // Item: text, start (minutes since 1970, base 36), location
     cal: { icon: "📅", label: "Calendar", add: "＋ New event", formTitle: "Event", textLabel: "What",
         placeholder: "e.g. Potluck dinner", empty: "No events yet.", contact: "Contact" },
-    // Item: text, date listed (as start), category, price for each, quantity
-    sale: { icon: "🏷", label: "Trade", add: "＋ Sell something", formTitle: "Trade", textLabel: "What are you selling?",
-        placeholder: "e.g. Tomato seedlings", empty: "Nothing for sale yet.", contact: "Seller" },
+    // Item: text, date listed (as start), category, price for each, quantity, and FIND_CODE if it's
+    // something the author wants to buy, not sell (`find` has the texts for those)
+    sale: { icon: "🏷", label: "Trade", add: "Lose Something", formTitle: "Lose Something", textLabel: "What do you want to lose?",
+        placeholder: "e.g. Tomato seedlings", empty: "Nothing here yet.", contact: "Seller", priceLabel: "Price for each, in $ (0 = free)",
+        find: { add: "Find Something", formTitle: "Find Something", textLabel: "What do you want to find?",
+            placeholder: "e.g. Canning jars", contact: "Buyer", priceLabel: "Most you'd pay for each, in $ (can be blank)" } },
 };
+const FIND_CODE = "f";
+const NEW_FIND = -1; // `form` for a new item to buy; 0 = any other new item
 // The codes are saved in items: don't reuse or change them, only add new ones.
 const SALE_CATEGORIES = { f: "Food", g: "Garden & animals", h: "Home & furniture", t: "Tools", e: "Electronics",
     c: "Clothing", v: "Vehicles", s: "Services", o: "Other" };
@@ -2253,12 +2276,14 @@ function pendingBoardOps(scope, type) {
     return [...(listPending.get(scope) || []), ...queued].filter((o) => o.board === type);
 }
 
-// An item's text as an object: { name, when (ms), place } or { name, when, category, price, quantity }.
+// An item's text as an object: { name, when (ms), place } or { name, when, category, price, quantity, find }.
+// `price` is NaN if a buyer left it blank.
 function readBoardItem(type, text) {
     const [name, when, ...rest] = text.split(LIST_FIELD_SEP);
     const item = { name, when: parseInt(when, 36) * 60000 };
     if (type === "cal") return { ...item, place: rest[0] || "" };
-    return { ...item, category: Object.hasOwn(SALE_CATEGORIES, rest[0]) ? rest[0] : "o", price: Number(rest[1]), quantity: Number(rest[2]) };
+    return { ...item, category: Object.hasOwn(SALE_CATEGORIES, rest[0]) ? rest[0] : "o", price: rest[1] ? Number(rest[1]) : NaN,
+        quantity: Number(rest[2]), find: rest[3] === FIND_CODE };
 }
 
 const packMinutes = (ms) => Math.floor(ms / 60000).toString(36);
@@ -2271,7 +2296,11 @@ function boardDate(ms, withTime) {
     return withTime ? `${day}, ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : day;
 }
 
-const priceText = (n) => (!Number.isFinite(n) ? "no price" : n === 0 ? "Free" : `$${n.toFixed(2)} each`);
+const priceText = (n, find) => (!Number.isFinite(n) ? (find ? "Any price" : "no price") : n === 0 ? "Free"
+    : `${find ? "Up to " : ""}$${n.toFixed(2)} each`);
+
+// The texts for an item or a form: those of `find` if it's something to buy.
+const boardWords = (type, find) => (find ? BOARDS[type].find : BOARDS[type]);
 
 // ----- The page -----
 
@@ -2280,7 +2309,7 @@ function setBoardStatus(text, isError = false) {
     $("board-status").classList.toggle("error", isError);
 }
 
-// `form`: undefined = the page, 0 = a new item, else the id of the item to edit. `scope` is null
+// `form`: undefined = the page, 0 or NEW_FIND = a new item, else the id of the item to edit. `scope` is null
 // for a channel whose key the app doesn't have yet.
 function showBoard(chatKey, scope, type, form, { push = true } = {}) {
     hideListView();
@@ -2298,7 +2327,7 @@ function showBoard(chatKey, scope, type, form, { push = true } = {}) {
     if (form !== undefined) fillBoardForm();
     renderBoard();
     refreshBoard();
-    if (form === 0) $("board-text").focus();
+    if (form <= 0) $("board-text").focus();
 }
 
 function hideBoard() {
@@ -2335,7 +2364,7 @@ function renderBoard() {
     const { chatKey, scope, type, form } = openBoard;
     const board = BOARDS[type];
     const isForm = form !== undefined;
-    $("board-title").textContent = `${board.icon} ${isForm ? board.formTitle : board.label}`;
+    $("board-title").textContent = `${board.icon} ${isForm ? boardWords(type, boardFormFind()).formTitle : board.label}`;
     $("board-subtitle").textContent = `in ${chatTitle(chatKey)}`;
     boardForm.hidden = !isForm;
     $("board-page").hidden = isForm;
@@ -2345,7 +2374,7 @@ function renderBoard() {
     const idle = ready && !!scope && listedAt > 0 && ops.length === 0;
     if (isForm) {
         const saving = ops.some((o) => o.kind !== "del");
-        $("board-save").textContent = saving ? "Saving…" : form ? "Save" : "Add";
+        $("board-save").textContent = saving ? "Saving…" : form > 0 ? "Save" : "Add";
         $("board-save").disabled = !idle;
         renderBoardBytes();
         return;
@@ -2356,6 +2385,9 @@ function renderBoard() {
     const age = listedAt ? `Updated ${timeAgo(Math.floor(listedAt / 1000))}.` : "Not loaded yet.";
     $("board-add").textContent = board.add;
     $("board-add").disabled = !idle;
+    $("board-find").hidden = !board.find;
+    $("board-find").textContent = board.find?.add || "";
+    $("board-find").disabled = !idle;
     $("board-refresh").disabled = !ready || !scope || loading;
     $("board-age").textContent = !scope ? "Connect to the radio once, so the app learns this channel's key."
         : !ready ? `${age} Not connected.`
@@ -2379,9 +2411,11 @@ function renderBoard() {
         section("", items.filter((e) => !isPast(e)).sort((a, b) => a.when - b.when));
         section("Past", items.filter(isPast).sort((a, b) => b.when - a.when), true);
     } else {
-        for (const [code, name] of Object.entries(SALE_CATEGORIES)) {
-            const some = items.filter((x) => x.category === code).sort((a, b) => b.when - a.when);
-            section(`${name} (${some.length})`, some);
+        for (const find of [false, true]) {
+            for (const [code, name] of Object.entries(SALE_CATEGORIES)) {
+                const some = items.filter((x) => x.find === find && x.category === code).sort((a, b) => b.when - a.when);
+                section(`${find ? "Looking for: " : ""}${name} (${some.length})`, some);
+            }
         }
     }
     if (!rows.length && listedAt && !lists.some(boardListOld)) rows.push(el("li", "hint", board.empty));
@@ -2396,11 +2430,13 @@ function boardRow(type, item, idle, past) {
         main.appendChild(el("div", "row-sub", `🕒 ${boardDate(item.when, true)}`));
         if (item.place) main.appendChild(el("div", "row-sub", `📍 ${item.place}`));
     } else {
-        const left = !Number.isFinite(item.quantity) ? "" : item.quantity === 0 ? " · sold out" : ` · ${item.quantity} available`;
-        main.appendChild(el("div", "row-sub", `${priceText(item.price)}${left} · listed ${boardDate(item.when, false)}`));
+        const left = !Number.isFinite(item.quantity) ? ""
+            : item.quantity === 0 ? (item.find ? " · found" : " · sold out")
+            : ` · ${item.quantity} ${item.find ? "wanted" : "available"}`;
+        main.appendChild(el("div", "row-sub", `${priceText(item.price, item.find)}${left} · listed ${boardDate(item.when, false)}`));
     }
     const mine = item.author === myNodeNum;
-    main.appendChild(el("div", "row-sub", `${BOARDS[type].contact}: ${mine ? "you" : displayName(item.author)}${item.state ? ` · ${item.state}` : ""}`));
+    main.appendChild(el("div", "row-sub", `${boardWords(type, item.find).contact}: ${mine ? "you" : displayName(item.author)}${item.state ? ` · ${item.state}` : ""}`));
     if (!mine) {
         const message = el("button", "btn", `💬 Message ${displayName(item.author)}`);
         message.type = "button";
@@ -2441,16 +2477,24 @@ function boardFormItem() {
     return null;
 }
 
+// Is the form for something to buy?
+function boardFormFind() {
+    const old = boardFormItem();
+    return old ? !!readBoardItem(openBoard.type, old.item.text).find : openBoard.form === NEW_FIND;
+}
+
 function fillBoardForm() {
     const { type } = openBoard;
+    const words = boardWords(type, boardFormFind());
     const old = boardFormItem();
     const v = old ? readBoardItem(type, old.item.text) : null;
     const two = (n) => String(n).padStart(2, "0");
     const d = v && Number.isFinite(v.when) ? new Date(v.when) : null;
     $("board-cal-fields").hidden = type !== "cal";
     $("board-sale-fields").hidden = type !== "sale";
-    $("board-text-label").textContent = BOARDS[type].textLabel;
-    $("board-text").placeholder = BOARDS[type].placeholder;
+    $("board-text-label").textContent = words.textLabel;
+    $("board-text").placeholder = words.placeholder;
+    $("board-price-label").textContent = words.priceLabel || "";
     $("board-text").value = v?.name || "";
     $("board-date").value = d ? `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}` : "";
     $("board-time").value = d ? `${two(d.getHours())}:${two(d.getMinutes())}` : "";
@@ -2476,13 +2520,15 @@ function readBoardForm() {
         const category = $("board-category").value;
         const price = clean("board-price").replace("$", "").trim().replace(",", ".");
         const quantity = clean("board-quantity");
+        const find = boardFormFind();
         problem = !category ? "Choose a category."
-            : !/^\d{1,6}(\.\d{1,2})?$/.test(price) ? "Fill in the price for each, like 5 or 2.50 (0 = free)."
+            : !(find && !price) && !/^\d{1,6}(\.\d{1,2})?$/.test(price) ? "Fill in the price for each, like 5 or 2.50 (0 = free)."
             : !/^\d{1,4}$/.test(quantity) ? "Fill in how many there are, as a whole number." : "";
         // The date listed stays the same when it's edited.
         const old = boardFormItem();
         const listed = old ? readBoardItem(type, old.item.text).when : NaN;
-        fields = [packMinutes(Number.isFinite(listed) ? listed : Date.now()), category, String(Number(price)), String(Number(quantity))];
+        fields = [packMinutes(Number.isFinite(listed) ? listed : Date.now()), category,
+            price && String(Number(price)), String(Number(quantity)), ...(find ? [FIND_CODE] : [])];
     }
     const text = [name, ...fields].join(LIST_FIELD_SEP);
     const bytes = utf8Len(text);
@@ -2510,7 +2556,7 @@ boardForm.addEventListener("submit", async (e) => {
         return;
     }
     const old = boardFormItem();
-    if (form && !old) {
+    if (form > 0 && !old) {
         setBoardStatus("This has been deleted meanwhile.", true);
         return;
     }
@@ -2579,6 +2625,8 @@ for (const [type, board] of Object.entries(BOARDS)) {
 }
 
 $("board-add").addEventListener("click", () => openBoard && showBoard(openBoard.chatKey, openBoard.scope, openBoard.type, 0));
+
+$("board-find").addEventListener("click", () => openBoard && showBoard(openBoard.chatKey, openBoard.scope, openBoard.type, NEW_FIND));
 
 $("board-refresh").addEventListener("click", () => {
     if (!openBoard?.scope || !ready || boardLoading(openBoard.scope, openBoard.type)) return;
@@ -4144,7 +4192,11 @@ function handleMeshPacket(pkt) {
     renderNodes();
 }
 
+const CONNECT_ERROR_MS = 10000; // how long a failed connection stays in the red box
+let connectErrorTimer;
+
 async function connect() {
+    clearTimeout(connectErrorTimer);
     log("Connect button clicked.");
     try {
         updateStatus("Connecting...", "Requesting device...");
@@ -4161,7 +4213,16 @@ async function connect() {
         await openLink();
     } catch (err) {
         log(`CRITICAL ERROR: ${err.name} - ${err.message}`);
+        // This try can fail while an automatic reconnect, running at the same time, gets through.
+        if (ready && device?.gatt?.connected) {
+            updateStatus("Connected");
+            return;
+        }
         updateStatus("Error", err.message);
+        connectErrorTimer = setTimeout(() => {
+            clearStatusError();
+            if (statusEl.textContent === "Error") updateStatus("Disconnected"); // the Connect button again
+        }, CONNECT_ERROR_MS);
     }
 }
 
