@@ -113,7 +113,10 @@
 
 // 1.0.26: updates show up on a reload, without clearing browsing data (see sw.js).
 
-const APP_VERSION = "1.0.26";
+// 1.0.27: long lists in the menus stop at half a screen and get a scroll bar, and tapping a heading
+// in Trade or Calendar closes that part (remembered on this device).
+
+const APP_VERSION = "1.0.27";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -622,7 +625,9 @@ function fillMenu(def, list) {
         items = [{ label: `Waiting for the reply to ${waiting}…`, disabled: true },
             ...items.map((i) => ((i.text && !i.confirm) || i.request ? { ...i, disabled: true } : i))];
     }
-    list.replaceChildren(
+    const oldScroll = list.querySelector(".scroll-box")?.scrollTop || 0;
+    const box = el("div", "scroll-box"); // for the items marked `row`, which come first
+    list.replaceChildren(box,
         ...items.map((item) => {
             const itemBtn = el("button", "menu-item", item.label);
             itemBtn.type = "button";
@@ -642,6 +647,9 @@ function fillMenu(def, list) {
             return itemBtn;
         })
     );
+    box.append(...[...list.children].filter((_, i) => items[i - 1]?.row));
+    if (box.children.length) box.scrollTop = oldScroll;
+    else box.remove();
     if (openMenu?.contains(list)) keepMenuOnScreen(list); // not for panels, which aren't inside their menu
 }
 
@@ -1984,8 +1992,8 @@ function listsMenuItems(chatKey) {
     const d = listStore[scope];
     const lists = Object.values(d?.lists || {}).filter((l) => !boardType(l)).sort((a, b) => a.title.localeCompare(b.title));
     const items = lists.map((l) => (listOpWaiting(scope, l.id, "drop")
-        ? { label: `🗑 ${l.title}: deleting…`, disabled: true }
-        : { label: `📋 ${l.title} (${l.count ?? l.items.length})${l.dropFailed ? " ⚠ not deleted" : ""}`,
+        ? { row: true, label: `🗑 ${l.title}: deleting…`, disabled: true }
+        : { row: true, label: `📋 ${l.title} (${l.count ?? l.items.length})${l.dropFailed ? " ⚠ not deleted" : ""}`,
             action: () => showListView(chatKey, scope, l.id) }));
     if (!lists.length) items.push({ label: d?.listedAt ? "No lists here yet." : "Checking for lists…", disabled: true });
     items.push({ label: "＋ New list", action: () => showListView(chatKey, scope, null) });
@@ -2317,6 +2325,8 @@ const EVENT_PAST_MS = 3 * 60 * 60 * 1000; // an event moves to "Past" this long 
 
 const boardView = $("board-view");
 const boardForm = $("board-form");
+const closedSections = new Set(store.get("closedSections", [])); // keys of the parts closed by a tap on their heading
+let boardShown = ""; // the HTML of the rows on the page, to redraw them only if they changed
 let boardFlash = ""; // status to show on the page the form goes back to
 
 $("board-category").replaceChildren(...[["", "Choose…"], ...Object.entries(SALE_CATEGORIES)].map(([code, name]) => {
@@ -2481,29 +2491,55 @@ function renderBoard() {
         return { ...readBoardItem(type, edit ? edit.text : item.text), id: item.id, listId: l.id, author: item.author, canChange, state };
     }));
     const rows = [];
-    const section = (heading, some, past = false) => {
+    const section = (key, heading, some, past = false) => {
         if (!some.length) return;
-        if (heading) rows.push(el("li", "board-heading", heading));
-        rows.push(...some.map((item) => boardRow(type, item, idle, past)));
+        const closed = !!heading && closedSections.has(key);
+        const li = el("li");
+        if (heading) {
+            const btn = el("button", "board-heading", `${closed ? "▸" : "▾"} ${heading} (${some.length})`);
+            btn.type = "button";
+            btn.setAttribute("aria-expanded", String(!closed));
+            btn.addEventListener("click", () => {
+                if (!closedSections.delete(key)) closedSections.add(key);
+                store.set("closedSections", [...closedSections]);
+                renderBoard();
+            });
+            li.appendChild(btn);
+        }
+        if (!closed) {
+            const ul = el("ul", "list scroll-box");
+            ul.dataset.key = key;
+            ul.append(...some.map((item) => boardRow(type, item, idle, past)));
+            li.appendChild(ul);
+        }
+        rows.push(li);
     };
     if (type === "cal") {
         const isPast = (e) => e.when < Date.now() - EVENT_PAST_MS;
-        section("", items.filter((e) => !isPast(e)).sort((a, b) => a.when - b.when));
-        section("Past", items.filter(isPast).sort((a, b) => b.when - a.when), true);
+        section("cal", "", items.filter((e) => !isPast(e)).sort((a, b) => a.when - b.when));
+        section("cal:past", "Past", items.filter(isPast).sort((a, b) => b.when - a.when), true);
     } else {
         for (const find of [false, true]) {
             for (const [code, name] of Object.entries(SALE_CATEGORIES)) {
                 const some = items.filter((x) => x.find === find && x.category === code).sort((a, b) => b.when - a.when);
-                section(`${find ? "Looking for: " : ""}${name} (${some.length})`, some);
+                section(`${find ? "find" : "sale"}:${code}`, `${find ? "Looking for: " : ""}${name}`, some);
             }
         }
     }
     if (!rows.length && listedAt && !lists.some(boardListOld)) rows.push(el("li", "hint", board.empty));
-    $("board-items").replaceChildren(...rows);
+    // Drawn every few seconds: leave the rows alone if nothing changed, and keep them scrolled as they were.
+    const html = rows.map((li) => li.outerHTML).join("");
+    if (html === boardShown) return;
+    boardShown = html;
+    const out = $("board-items");
+    const scrolled = new Map([...out.querySelectorAll(".scroll-box")].map((ul) => [ul.dataset.key, ul.scrollTop]));
+    out.replaceChildren(...rows);
+    for (const ul of out.querySelectorAll(".scroll-box")) ul.scrollTop = scrolled.get(ul.dataset.key) || 0;
 }
 
 function boardRow(type, item, idle, past) {
     const li = el("li", `row board-item${item.state ? " pending" : ""}${past ? " past" : ""}`);
+    li.dataset.id = item.id;
     const main = el("div", "row-main");
     main.appendChild(el("div", "row-title", item.name));
     if (type === "cal") {
@@ -3067,9 +3103,9 @@ function voteMenuItems(chatKey) {
     const ops = pendingVoteOps(scope);
     const items = qs.map((q) => {
         const topic = q.topic ? `${voteTopicName(scope, q.topic)}: ` : "";
-        if (ops.some((o) => o.kind === "vdrop" && o.id === q.id)) return { label: `🗑 ${topic}${q.text}: deleting…`, disabled: true };
+        if (ops.some((o) => o.kind === "vdrop" && o.id === q.id)) return { row: true, label: `🗑 ${topic}${q.text}: deleting…`, disabled: true };
         const n = voteTotal(q);
-        return { label: `${q.open ? "🗳" : "🔒"} ${topic}${q.text} (${n} vote${n === 1 ? "" : "s"})${q.mine !== null ? " ✓" : q.theirs?.value != null ? " 👥" : ""}`,
+        return { row: true, label: `${q.open ? "🗳" : "🔒"} ${topic}${q.text} (${n} vote${n === 1 ? "" : "s"})${q.mine !== null ? " ✓" : q.theirs?.value != null ? " 👥" : ""}`,
             action: () => showVoteView(chatKey, scope, q.id) };
     });
     if (!qs.length) items.push({ label: d?.listedAt ? "No questions here yet." : "Checking for questions…", disabled: true });

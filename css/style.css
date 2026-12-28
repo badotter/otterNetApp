@@ -422,6 +422,30 @@ h1 .version {
     overflow-y: auto;
 }
 
+/* A long list in a menu: half the screen at most, then its own scroll bar (always visible, also on
+   phones, which normally hide it). */
+.scroll-box {
+    max-height: 50vh;
+    overflow-y: auto;
+}
+
+.scroll-box::-webkit-scrollbar {
+    width: 8px;
+}
+
+.scroll-box::-webkit-scrollbar-track {
+    background: #1e1e1e;
+}
+
+.scroll-box::-webkit-scrollbar-thumb {
+    background: #03dac6;
+    border-radius: 4px;
+}
+
+#menu-panel .menu-item {
+    width: 100%;
+}
+
 #menu-panel:not([hidden]) ~ * {
     display: none !important;
 }
@@ -593,9 +617,15 @@ h1 .version {
 }
 
 .board-heading {
-    padding: 14px 8px 4px;
+    display: block;
+    width: 100%;
+    padding: 14px 8px 8px;
+    border: none;
+    background: none;
     color: #03dac6;
     font-weight: bold;
+    text-align: left;
+    cursor: pointer;
 }
 
 .board-item {
