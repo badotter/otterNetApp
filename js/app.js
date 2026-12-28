@@ -109,7 +109,11 @@
 // below the buttons, until you tap its button again. Going back from what you opened in it returns
 // to it.
 
-const APP_VERSION = "1.0.24";
+// 1.0.25: closing a menu, or going back to one, no longer asks the server for new room posts.
+
+// 1.0.26: updates show up on a reload, without clearing browsing data (see sw.js).
+
+const APP_VERSION = "1.0.26";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -447,6 +451,7 @@ function renderChatList() {
 function openChat(key, { push = true } = {}) {
     closeMenus();
     getConversation(key);
+    const returning = openChatKey === key; // from a menu, or a page opened in one
     openChatKey = key;
     hideListView();
     hideVoteView();
@@ -464,7 +469,7 @@ function openChat(key, { push = true } = {}) {
     if (key.startsWith("dm:") && isOtterNetServer(num) && Date.now() - (lastInboxCheck.get(num) || 0) > INBOX_RECHECK_MS) {
         checkInbox(num);
     }
-    if (key.startsWith("room:") && Date.now() - (lastRoomFetch.get(key) || 0) > ROOM_REFETCH_MS) {
+    if (!returning && key.startsWith("room:") && Date.now() - (lastRoomFetch.get(key) || 0) > ROOM_REFETCH_MS) {
         queueRoomFetch(key.slice(5), 0);
     }
     chatScope(key); // works out a channel's list scope ahead of its Lists menu
