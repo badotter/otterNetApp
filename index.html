@@ -6,7 +6,7 @@
     <title>otterNet Web Client</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#000000">
-    <meta name="version" content="1.0.22">
+    <meta name="version" content="1.0.24">
     <link rel="stylesheet" href="css/style.css">
     <script>
         // Show any JavaScript error on the page itself, since phones have no dev console.
@@ -38,7 +38,7 @@
     <div id="app">
         <div id="error-box" hidden></div>
         <header>
-            <h1>otterNet <span id="app-version" class="version">v1.0.22</span></h1>
+            <h1>otterNet <span id="app-version" class="version">v1.0.24</span></h1>
             <button id="connect-btn" class="status-badge disconnected">Connect to Heltec</button>
         </header>
 
@@ -70,6 +70,22 @@
                         <button id="room-refresh" class="icon-btn" type="button" aria-label="Check for new posts" title="Check for new posts" hidden>&#8635;</button>
                     </div>
                     <div id="server-commands" class="command-bar" hidden></div>
+                    <!-- The open menu of a room or channel, instead of everything below it here -->
+                    <div id="menu-panel" hidden>
+                        <!-- Calendar or Trade -->
+                        <div id="board-page" hidden>
+                            <div id="board-buttons">
+                                <button type="button" id="board-add" class="btn primary"></button>
+                                <button type="button" id="board-find" class="btn primary" hidden></button>
+                            </div>
+                            <div id="board-page-status" class="key-status" role="status"></div>
+                            <div id="board-age-row">
+                                <span id="board-age" class="hint"></span>
+                                <button id="board-refresh" class="icon-btn" type="button" aria-label="Reload" title="Reload">&#8635;</button>
+                            </div>
+                            <ul id="board-items" class="list"></ul>
+                        </div>
+                    </div>
                     <div id="messages"></div>
                     <form id="composer" autocomplete="off">
                         <button type="button" id="via-btn" class="chip via-chip" aria-pressed="false" hidden>via otterNet</button>
@@ -117,7 +133,7 @@
                     <div id="list-add-bytes" class="hint"></div>
                 </div>
 
-                <!-- A room's or channel's Calendar or Trade page, and its new/edit form -->
+                <!-- The form for a new or changed item in a room's or channel's Calendar or Trade -->
                 <div id="board-view" hidden>
                     <div class="chat-header">
                         <button id="board-back" class="icon-btn" type="button" aria-label="Back">&#8592;</button>
@@ -125,10 +141,9 @@
                             <div id="board-title"></div>
                             <div id="board-subtitle" class="sub"></div>
                         </div>
-                        <button id="board-refresh" class="icon-btn" type="button" aria-label="Reload" title="Reload">&#8635;</button>
                     </div>
                     <div id="board-status" class="key-status" role="status"></div>
-                    <form id="board-form" class="node-form list-settings" autocomplete="off" novalidate hidden>
+                    <form id="board-form" class="node-form list-settings" autocomplete="off" novalidate>
                         <label><span id="board-text-label"></span>
                             <input type="text" id="board-text">
                         </label>
@@ -156,14 +171,6 @@
                         </div>
                         <div id="board-bytes" class="hint"></div>
                     </form>
-                    <div id="board-page">
-                        <div class="buttons">
-                            <button type="button" id="board-add" class="btn primary"></button>
-                            <button type="button" id="board-find" class="btn primary" hidden></button>
-                        </div>
-                        <p id="board-age" class="hint"></p>
-                        <ul id="board-items" class="list"></ul>
-                    </div>
                 </div>
 
                 <!-- One question (from a room's or channel's Vote menu), or the new-question form -->

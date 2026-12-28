@@ -361,7 +361,7 @@ h1 .version {
     cursor: not-allowed;
 }
 
-/* Dropdown menus: the list floats over the messages instead of pushing them down */
+/* Dropdown menus. In a DM with a server, the list floats over the messages. */
 .menu {
     position: relative;
 }
@@ -405,6 +405,40 @@ h1 .version {
 .menu-item:focus-visible {
     background-color: #2c2c2c;
     outline: none;
+}
+
+/* In a room or channel, four buttons share the width, and the open menu fills the page below. */
+.menu[data-kind="lists"] {
+    flex: 1 1 auto;
+}
+
+.menu[data-kind="lists"] .menu-btn {
+    width: 100%;
+    padding: 6px;
+    white-space: nowrap;
+}
+
+#menu-panel {
+    overflow-y: auto;
+}
+
+#menu-panel:not([hidden]) ~ * {
+    display: none !important;
+}
+
+#menu-panel .menu-list {
+    position: static;
+    padding: 0;
+    background: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+}
+
+#menu-panel .menu-item {
+    padding: 14px 8px;
+    border-bottom: 1px solid #2a2a2a;
+    overflow-wrap: anywhere;
 }
 
 #composer {
@@ -535,12 +569,27 @@ h1 .version {
 /* ---------- Calendar and Trade ---------- */
 
 #board-page {
-    padding-top: 8px;
+    padding-top: 12px;
 }
 
-#board-items {
-    max-height: calc(100vh - 290px);
-    overflow-y: auto;
+#board-page-status:empty {
+    display: none;
+}
+
+#board-age-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+/* Sell and Buy: half the width each. */
+#board-buttons.pair {
+    display: flex;
+    gap: 16px;
+}
+
+#board-buttons.pair .btn {
+    flex: 1;
 }
 
 .board-heading {
@@ -605,17 +654,6 @@ h1 .version {
 }
 
 /* ---------- Votes ---------- */
-
-.vote-menu .menu-list {
-    width: max-content;
-    max-width: calc(100vw - 120px);
-    max-height: 60vh;
-    overflow-y: auto;
-}
-
-.vote-menu .menu-item {
-    white-space: normal;
-}
 
 #vote-form [hidden] {
     display: none;

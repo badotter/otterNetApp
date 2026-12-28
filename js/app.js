@@ -103,7 +103,13 @@
 
 // 1.0.22: it also goes away by itself after 10 seconds, and isn't shown if we are connected.
 
-const APP_VERSION = "1.0.22";
+// 1.0.23: those Trade buttons are now "Sell" and "Buy", and fill the width of the page.
+
+// 1.0.24: Calendar, Trade, Vote and Other all open the same way: a dropdown that fills the page
+// below the buttons, until you tap its button again. Going back from what you opened in it returns
+// to it.
+
+const APP_VERSION = "1.0.24";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -439,6 +445,7 @@ function renderChatList() {
 }
 
 function openChat(key, { push = true } = {}) {
+    closeMenus();
     getConversation(key);
     openChatKey = key;
     hideListView();
@@ -464,6 +471,7 @@ function openChat(key, { push = true } = {}) {
 }
 
 function closeChat() {
+    closeMenus();
     openChatKey = null;
     hideListView();
     hideVoteView();
@@ -509,28 +517,66 @@ function isOtterNetServer(num) {
     return /^otternet/i.test(longName);
 }
 
-let openMenu = null; // the .menu element whose list is showing
+// Two sorts of dropdown: the server menus in a DM float over the messages, and those of a room or
+// channel (Calendar, Trade, Vote, Other) are panels, which fill the page below the buttons. An open
+// panel has its own browser history entry, { chat, menu: id }: back closes it, and going back from
+// a page opened in it returns to it.
+let openMenu = null; // the .menu element that's open
+const menuParts = new Map(); // .menu element -> { def, body: what opens }
+const panelMenus = {}; // id -> .menu element
+const menuPanel = $("menu-panel");
 
+const isPanelMenu = (menu) => menu?.dataset.kind === "lists";
+
+// Only hides it: see leavePanel for closing a panel by hand.
 function closeMenus() {
     if (!openMenu) return;
-    openMenu.querySelector(".menu-list").hidden = true;
+    const { def, body } = menuParts.get(openMenu);
     openMenu.querySelector(".menu-btn").setAttribute("aria-expanded", "false");
     openMenu = null;
+    body.hidden = true;
+    menuPanel.hidden = true;
+    def.close?.();
 }
 
-function toggleMenu(menu) {
-    const wasOpen = openMenu === menu;
+function showMenu(menu) {
     closeMenus();
-    if (wasOpen) return;
-    menu.querySelector(".menu-list").hidden = false;
-    menu.querySelector(".menu-btn").setAttribute("aria-expanded", "true");
+    const { def, body } = menuParts.get(menu);
     openMenu = menu;
-    keepMenuOnScreen();
+    menu.querySelector(".menu-btn").setAttribute("aria-expanded", "true");
+    body.hidden = false;
+    menuPanel.hidden = !isPanelMenu(menu);
+    if (def.open) def.open();
+    else fillMenu(def, body);
+    if (isPanelMenu(menu)) {
+        menuPanel.scrollTop = 0;
+        sizeMenuPanel();
+    }
 }
 
-// Menus open below the left edge of their button; near the right edge of the screen, further left.
-function keepMenuOnScreen() {
-    const list = openMenu.querySelector(".menu-list");
+function openPanel(menu, { push = true } = {}) {
+    if (push) history[history.state?.menu ? "replaceState" : "pushState"]({ chat: openChatKey, menu: menuParts.get(menu).def.id }, "");
+    showMenu(menu);
+}
+
+// Back to the messages.
+function leavePanel() {
+    closeMenus();
+    if (history.state?.menu) history.back(); // popstate opens the chat
+    else openChat(openChatKey, { push: false });
+}
+
+// From below the buttons to the bottom of the screen.
+function sizeMenuPanel() {
+    if (menuPanel.hidden) return;
+    const top = menuPanel.getBoundingClientRect().top + window.scrollY;
+    menuPanel.style.height = `${Math.max(240, window.innerHeight - top - 12)}px`;
+}
+window.addEventListener("resize", sizeMenuPanel);
+
+// Server menus open below the left edge of their button; near the right edge of the screen,
+// further left.
+function keepMenuOnScreen(list) {
     list.style.left = "0";
     const over = list.getBoundingClientRect().right - (document.documentElement.clientWidth - 8);
     if (over > 0) list.style.left = `${-over}px`;
@@ -561,7 +607,7 @@ function noteServerReply(server, body, isLast) {
     serverCommands.delete(server);
     serverBusyUntil.set(server, 0);
     const def = SERVER_MENUS.find((d) => d.el === openMenu);
-    if (def) fillMenu(def, openMenu.querySelector(".menu-list"));
+    if (def) fillMenu(def, menuParts.get(openMenu).body);
 }
 
 function fillMenu(def, list) {
@@ -582,7 +628,7 @@ function fillMenu(def, list) {
             }
             if (item.text) itemBtn.title = `Send ${item.text}`;
             itemBtn.addEventListener("click", () => {
-                closeMenus();
+                if (!item.stay) closeMenus();
                 if (!openChatKey) return;
                 if (item.confirm && !confirm(item.confirm)) return;
                 if (item.action) item.action(Number(openChatKey.slice(3)));
@@ -591,39 +637,52 @@ function fillMenu(def, list) {
             return itemBtn;
         })
     );
-    if (openMenu?.contains(list)) keepMenuOnScreen(); // redrawn while open: it may be wider now
+    if (openMenu?.contains(list)) keepMenuOnScreen(list); // not for panels, which aren't inside their menu
 }
 
 // Builds one dropdown into the command bar. `kind` is "server" (DMs with an otterNet server)
-// or "lists" (room and channel chats); renderCommandBar shows the ones for the open chat.
+// or "lists" (room and channel chats, a panel); renderCommandBar shows the ones for the open chat.
+// It has `items`, or its own element `body`, with `open` and `close` called as it opens and closes.
 function buildMenu(def, kind) {
     const menu = el("div", "menu");
     menu.dataset.kind = kind;
     const btn = el("button", "chip menu-btn", `${def.label} ▾`);
     btn.type = "button";
-    btn.setAttribute("aria-haspopup", "menu");
     btn.setAttribute("aria-expanded", "false");
 
-    const list = el("div", "menu-list");
-    list.setAttribute("role", "menu");
-    list.hidden = true;
+    const body = def.body || el("div", "menu-list");
+    if (!def.body) {
+        btn.setAttribute("aria-haspopup", "menu");
+        body.setAttribute("role", "menu");
+    }
+    body.hidden = true;
+    menuParts.set(menu, { def, body });
     btn.addEventListener("click", () => {
-        if (openMenu !== menu) fillMenu(def, list);
-        toggleMenu(menu);
+        if (isPanelMenu(menu)) {
+            if (openMenu === menu) leavePanel();
+            else openPanel(menu);
+        } else if (openMenu === menu) closeMenus();
+        else showMenu(menu);
     });
-    menu.append(btn, list);
+    menu.appendChild(btn);
+    if (isPanelMenu(menu)) {
+        panelMenus[def.id] = menu;
+        menuPanel.appendChild(body);
+    } else menu.appendChild(body);
     commandBar.appendChild(menu);
     return menu;
 }
 
 for (const def of SERVER_MENUS) def.el = buildMenu(def, "server");
 
-// A tap anywhere outside the open menu, or Escape, closes it.
+// A tap anywhere outside an open server menu closes it, and Escape closes any menu.
 document.addEventListener("click", (e) => {
-    if (openMenu && !openMenu.contains(e.target)) closeMenus();
+    if (openMenu && !isPanelMenu(openMenu) && !openMenu.contains(e.target)) closeMenus();
 });
 document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeMenus();
+    if (e.key !== "Escape") return;
+    if (isPanelMenu(openMenu)) leavePanel();
+    else closeMenus();
 });
 
 // Server menus show in a DM with an otterNet server, enabled only when we can send. The
@@ -679,7 +738,7 @@ function addMessage(key, msg) {
     if (conv.messages.some((m) => m.id === msg.id && m.from === msg.from)) return; // duplicate
     conv.messages.push(msg);
     if (conv.messages.length > MAX_MESSAGES_PER_CHAT) conv.messages.splice(0, conv.messages.length - MAX_MESSAGES_PER_CHAT);
-    const visible = openChatKey === key && currentTab === "chats" && !chatView.hidden;
+    const visible = openChatKey === key && currentTab === "chats" && !chatView.hidden && !isPanelMenu(openMenu);
     if (visible) {
         const atBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 60;
         messagesEl.appendChild(messageEl(key, msg));
@@ -1178,7 +1237,7 @@ setInterval(() => {
         fetchRoom(roomCatchUp[next].id); // also takes it off the queue
         return;
     }
-    if (!key?.startsWith("room:") || document.hidden || currentTab !== "chats" || chatView.hidden) return;
+    if (!key?.startsWith("room:") || document.hidden || currentTab !== "chats" || chatView.hidden || isPanelMenu(openMenu)) return;
     const id = key.slice(5);
     if (now - (lastRoomFetch.get(key) || 0) >= ROOM_SAFETY_POLL_MS && roomCanAsk(id, now)) fetchRoom(id);
 }, 2000);
@@ -1895,7 +1954,7 @@ function handleListLine(server, body) {
             delete d.lists[listId];
             dropQueuedListOps(scope, listId);
             log(`[Lists] Deleted list ${listId}.`);
-            if (openList?.scope === scope && openList.id === listId) openChat(openList.chatKey, { push: false });
+            if (openList?.scope === scope && openList.id === listId) backToMenu(openList.chatKey, "list", listsMenuEl);
             break;
     }
     saveLists();
@@ -1931,22 +1990,21 @@ function listsMenuItems(chatKey) {
         items.push({ label: "↻ Reloading… can take a minute", disabled: true });
     } else {
         const age = d?.listedAt ? ` (updated ${timeAgo(Math.floor(d.listedAt / 1000))})` : "";
-        items.push({ label: `↻ Reload lists${age}`, action: () => {
+        items.push({ label: `↻ Reload lists${age}`, stay: true, action: () => {
             if (!ready) return;
             queueListsFetch(scope, 0, true);
-            // Reopen the menu so the result shows (after this click has closed it).
-            setTimeout(() => { if (openMenu !== listsMenuEl) listsMenuEl.querySelector(".menu-btn").click(); }, 0);
+            refreshListsMenu();
         } });
     }
     return items;
 }
 
-const LISTS_MENU = { label: "Other", items: () => listsMenuItems(openChatKey) };
+const LISTS_MENU = { id: "lists", label: "Other", items: () => listsMenuItems(openChatKey) };
 const listsMenuEl = buildMenu(LISTS_MENU, "lists");
 
 // If the Lists menu is showing, redraw it (new lists arrived).
 function refreshListsMenu() {
-    if (openMenu === listsMenuEl) fillMenu(LISTS_MENU, listsMenuEl.querySelector(".menu-list"));
+    if (openMenu === listsMenuEl) fillMenu(LISTS_MENU, menuParts.get(listsMenuEl).body);
 }
 
 // ----- List view -----
@@ -1959,8 +2017,8 @@ function setListStatus(text, isError = false) {
     listStatusEl.classList.toggle("error", isError);
 }
 
-// Leaves the new-list or new-question form (`kind` "list" or "vote") for its chat, with the
-// menu open.
+// Leaves a list or a question, or the form for a new one (`kind` "list" or "vote"), for the menu
+// it was opened from.
 let menuAfterBack = null; // the menu to open once history.back() has brought the chat back
 
 function backToMenu(chatKey, kind, menuEl) {
@@ -1970,10 +2028,11 @@ function backToMenu(chatKey, kind, menuEl) {
         return;
     }
     openChat(chatKey, { push: false });
-    if (openMenu !== menuEl) menuEl.querySelector(".menu-btn").click();
+    openPanel(menuEl);
 }
 
 function showListView(chatKey, scope, id, { push = true, replace = false } = {}) {
+    closeMenus();
     hideVoteView();
     hideBoard();
     openChatKey = chatKey;
@@ -2228,7 +2287,7 @@ $("list-back").addEventListener("click", () => {
 });
 
 // ---------- Calendar and Trade ----------
-// Two pages in every room and channel, each kept as a shared list ("Shared Lists" in the spec) with
+// Two menus in every room and channel, each kept as a shared list ("Shared Lists" in the spec) with
 // extra fields in its items. The list's title says which it is, and it's made when the first item
 // is added. If two people did that at the same time, there are two lists: the page shows both as
 // one. The contact person or seller is the node that added the item, which the server vouches for.
@@ -2239,9 +2298,9 @@ const BOARDS = {
         placeholder: "e.g. Potluck dinner", empty: "No events yet.", contact: "Contact" },
     // Item: text, date listed (as start), category, price for each, quantity, and FIND_CODE if it's
     // something the author wants to buy, not sell (`find` has the texts for those)
-    sale: { icon: "🏷", label: "Trade", add: "Lose Something", formTitle: "Lose Something", textLabel: "What do you want to lose?",
+    sale: { icon: "🏷", label: "Trade", add: "Sell", formTitle: "Sell", textLabel: "What are you selling?",
         placeholder: "e.g. Tomato seedlings", empty: "Nothing here yet.", contact: "Seller", priceLabel: "Price for each, in $ (0 = free)",
-        find: { add: "Find Something", formTitle: "Find Something", textLabel: "What do you want to find?",
+        find: { add: "Buy", formTitle: "Buy", textLabel: "What do you want to buy?",
             placeholder: "e.g. Canning jars", contact: "Buyer", priceLabel: "Most you'd pay for each, in $ (can be blank)" } },
 };
 const FIND_CODE = "f";
@@ -2305,13 +2364,33 @@ const boardWords = (type, find) => (find ? BOARDS[type].find : BOARDS[type]);
 // ----- The page -----
 
 function setBoardStatus(text, isError = false) {
-    $("board-status").textContent = text;
-    $("board-status").classList.toggle("error", isError);
+    const out = $(openBoard?.form === undefined ? "board-page-status" : "board-status");
+    out.textContent = text;
+    out.classList.toggle("error", isError);
 }
 
-// `form`: undefined = the page, 0 or NEW_FIND = a new item, else the id of the item to edit. `scope` is null
-// for a channel whose key the app doesn't have yet.
+// Fills the page in the open menu. `scope` is null for a channel whose key the app doesn't have yet.
+function openBoardPage(type) {
+    const chatKey = openChatKey;
+    const board = { chatKey, scope: knownScope(chatKey), type, form: undefined };
+    openBoard = board;
+    setBoardStatus(boardFlash);
+    boardFlash = "";
+    renderBoard();
+    refreshBoard();
+    if (board.scope) return;
+    chatScope(chatKey).then((scope) => {
+        if (!scope || openBoard !== board) return;
+        board.scope = scope;
+        renderBoard();
+        refreshBoard();
+    });
+}
+
+// Opens the form. `form`: 0 or NEW_FIND = a new item, else the id of the item to edit. In
+// `openBoard`, undefined = the page.
 function showBoard(chatKey, scope, type, form, { push = true } = {}) {
+    closeMenus();
     hideListView();
     hideVoteView();
     openChatKey = chatKey;
@@ -2321,10 +2400,9 @@ function showBoard(chatKey, scope, type, form, { push = true } = {}) {
     chatListView.hidden = true;
     chatView.hidden = true;
     boardView.hidden = false;
-    setBoardStatus(boardFlash);
-    boardFlash = "";
+    setBoardStatus("");
     if (push) history.pushState({ chat: chatKey, board: { scope, type, form } }, "");
-    if (form !== undefined) fillBoardForm();
+    fillBoardForm();
     renderBoard();
     refreshBoard();
     if (form <= 0) $("board-text").focus();
@@ -2363,16 +2441,12 @@ function renderBoard() {
     if (!openBoard) return;
     const { chatKey, scope, type, form } = openBoard;
     const board = BOARDS[type];
-    const isForm = form !== undefined;
-    $("board-title").textContent = `${board.icon} ${isForm ? boardWords(type, boardFormFind()).formTitle : board.label}`;
-    $("board-subtitle").textContent = `in ${chatTitle(chatKey)}`;
-    boardForm.hidden = !isForm;
-    $("board-page").hidden = isForm;
-    $("board-refresh").hidden = isForm;
     const listedAt = listStore[scope]?.listedAt || 0;
     const ops = scope ? pendingBoardOps(scope, type) : [];
     const idle = ready && !!scope && listedAt > 0 && ops.length === 0;
-    if (isForm) {
+    if (form !== undefined) {
+        $("board-title").textContent = `${board.icon} ${boardWords(type, boardFormFind()).formTitle}`;
+        $("board-subtitle").textContent = `in ${chatTitle(chatKey)}`;
         const saving = ops.some((o) => o.kind !== "del");
         $("board-save").textContent = saving ? "Saving…" : form > 0 ? "Save" : "Add";
         $("board-save").disabled = !idle;
@@ -2386,6 +2460,7 @@ function renderBoard() {
     $("board-add").textContent = board.add;
     $("board-add").disabled = !idle;
     $("board-find").hidden = !board.find;
+    $("board-buttons").classList.toggle("pair", !!board.find);
     $("board-find").textContent = board.find?.add || "";
     $("board-find").disabled = !idle;
     $("board-refresh").disabled = !ready || !scope || loading;
@@ -2431,7 +2506,7 @@ function boardRow(type, item, idle, past) {
         if (item.place) main.appendChild(el("div", "row-sub", `📍 ${item.place}`));
     } else {
         const left = !Number.isFinite(item.quantity) ? ""
-            : item.quantity === 0 ? (item.find ? " · found" : " · sold out")
+            : item.quantity === 0 ? (item.find ? " · bought" : " · sold out")
             : ` · ${item.quantity} ${item.find ? "wanted" : "available"}`;
         main.appendChild(el("div", "row-sub", `${priceText(item.price, item.find)}${left} · listed ${boardDate(item.when, false)}`));
     }
@@ -2611,17 +2686,8 @@ function deleteBoardItem(item) {
 
 // In the command bar.
 for (const [type, board] of Object.entries(BOARDS)) {
-    const box = el("div", "menu");
-    box.dataset.kind = "lists";
-    const btn = el("button", "chip menu-btn", board.label);
-    btn.type = "button";
-    btn.addEventListener("click", async () => {
-        const chatKey = openChatKey;
-        const scope = await chatScope(chatKey);
-        if (openChatKey === chatKey && !chatView.hidden) showBoard(chatKey, scope, type);
-    });
-    box.appendChild(btn);
-    commandBar.appendChild(box);
+    buildMenu({ id: type, label: board.label, body: $("board-page"), open: () => openBoardPage(type),
+        close: () => { if (openBoard?.form === undefined) openBoard = null; } }, "lists");
 }
 
 $("board-add").addEventListener("click", () => openBoard && showBoard(openBoard.chatKey, openBoard.scope, openBoard.type, 0));
@@ -2639,10 +2705,8 @@ $("board-cancel").addEventListener("click", () => $("board-back").click());
 
 $("board-back").addEventListener("click", () => {
     if (!openBoard) return;
-    const { chatKey, scope, type, form } = openBoard;
-    if (history.state?.board) history.back();
-    else if (form !== undefined) showBoard(chatKey, scope, type, undefined, { push: false });
-    else openChat(chatKey, { push: false });
+    const { chatKey, type } = openBoard;
+    backToMenu(chatKey, "board", panelMenus[type]);
 });
 
 // ---------- Votes (questions stored on a server, scoped to a room or a channel) ----------
@@ -2952,7 +3016,7 @@ function handleVoteLine(server, body) {
             takeVoteOp(scope, (o) => o.kind === "vdrop" && o.id === id);
             delete d.qs[id];
             log(`[Vote] Deleted question ${id}.`);
-            if (openVote?.scope === scope && openVote.id === id) openChat(openVote.chatKey, { push: false });
+            if (openVote?.scope === scope && openVote.id === id) backToMenu(openVote.chatKey, "vote", voteMenuEl);
             break;
     }
     saveVotes();
@@ -3014,22 +3078,21 @@ function voteMenuItems(chatKey) {
         items.push({ label: "↻ Reloading… can take a minute", disabled: true });
     } else {
         const age = d?.listedAt ? ` (updated ${timeAgo(Math.floor(d.listedAt / 1000))})` : "";
-        items.push({ label: `↻ Reload votes${age}`, action: () => {
+        items.push({ label: `↻ Reload votes${age}`, stay: true, action: () => {
             if (!ready) return;
             queueVotesFetch(scope, { force: true });
-            setTimeout(() => { if (openMenu !== voteMenuEl) voteMenuEl.querySelector(".menu-btn").click(); }, 0);
+            refreshVoteMenu();
         } });
     }
     return items;
 }
 
-const VOTE_MENU = { label: "Vote", items: () => voteMenuItems(openChatKey) };
+const VOTE_MENU = { id: "vote", label: "Vote", items: () => voteMenuItems(openChatKey) };
 const voteMenuEl = buildMenu(VOTE_MENU, "lists"); // shown wherever the Lists menu is
-voteMenuEl.classList.add("vote-menu");
 commandBar.appendChild(listsMenuEl); // "Other" goes last
 
 function refreshVoteMenu() {
-    if (openMenu === voteMenuEl) fillMenu(VOTE_MENU, voteMenuEl.querySelector(".menu-list"));
+    if (openMenu === voteMenuEl) fillMenu(VOTE_MENU, menuParts.get(voteMenuEl).body);
 }
 
 // ----- Question view -----
@@ -3040,6 +3103,7 @@ function setVoteStatus(text, isError = false) {
 }
 
 function showVoteView(chatKey, scope, id, { push = true, replace = false } = {}) {
+    closeMenus();
     hideListView();
     hideBoard();
     openChatKey = chatKey;
@@ -4375,7 +4439,9 @@ window.addEventListener("popstate", (e) => {
     else if (e.state?.vote) showVoteView(e.state.chat, e.state.vote.scope, e.state.vote.id, { push: false });
     else if (e.state?.chat) {
         openChat(e.state.chat, { push: false });
-        if (menuAfterBack && openMenu !== menuAfterBack) menuAfterBack.querySelector(".menu-btn").click();
+        const menu = panelMenus[e.state.menu];
+        if (menuAfterBack && menuAfterBack !== menu) openPanel(menuAfterBack);
+        else if (menu) openPanel(menu, { push: false });
     } else if (openChatKey) closeChat();
     menuAfterBack = null;
 });
