@@ -94,7 +94,10 @@
 // 1.0.18: Calendar and For Sale, next to Lists in every room and channel. Every event and every
 // item for sale has a button to message the person who put it there. No Pico change needed.
 
-const APP_VERSION = "1.0.18";
+// 1.0.19: the Lists menu is now "Other", after Vote, and For Sale is now "Trade". Menus near the
+// right edge open further left, to stay on the screen.
+
+const APP_VERSION = "1.0.19";
 const LIB_URL = new URL("meshtastic-protobufs.js", document.currentScript.src).href;
 let create, toBinary, fromBinary, Mesh, Portnums;
 window.__otterAppLoaded = true;
@@ -504,6 +507,15 @@ function toggleMenu(menu) {
     menu.querySelector(".menu-list").hidden = false;
     menu.querySelector(".menu-btn").setAttribute("aria-expanded", "true");
     openMenu = menu;
+    keepMenuOnScreen();
+}
+
+// Menus open below the left edge of their button; near the right edge of the screen, further left.
+function keepMenuOnScreen() {
+    const list = openMenu.querySelector(".menu-list");
+    list.style.left = "0";
+    const over = list.getBoundingClientRect().right - (document.documentElement.clientWidth - 8);
+    if (over > 0) list.style.left = `${-over}px`;
 }
 
 // The command a server menu last sent, until its reply is in: server num -> { text, at }. A second
@@ -561,6 +573,7 @@ function fillMenu(def, list) {
             return itemBtn;
         })
     );
+    if (openMenu?.contains(list)) keepMenuOnScreen(); // redrawn while open: it may be wider now
 }
 
 // Builds one dropdown into the command bar. `kind` is "server" (DMs with an otterNet server)
@@ -1344,7 +1357,7 @@ function handleRoomLine(server, body, time) {
 }
 
 // ---------- Shared lists (stored blind on a server, scoped to a room or a channel) ----------
-// Protocol: docs/protocol_spec.md, "Shared Lists". Every room and every channel has a "Lists"
+// Protocol: docs/protocol_spec.md, "Shared Lists". Every room and every channel has an "Other"
 // menu. A room's lists use the room key; a channel's use a key made from its name and PSK, so
 // everyone on that channel (and nobody else) can read them. The server can't read titles or
 // items, but knows who wrote each one and enforces the list's edit mode: the owner can change
@@ -1360,7 +1373,7 @@ const LISTS_REFETCH_MS = 2 * 60 * 1000;  // opening the Lists menu reloads the i
 // change is never sent while this one could still be matched to its reply.
 const LIST_REPLY_TIMEOUT_MS = 55 * 1000;
 // Items can have fields (price, date...): text, then each field after this character. Calendar and
-// For Sale use them.
+// Trade use them.
 const LIST_FIELD_SEP = "\u001f";
 const LIST_MODES = {
     open: "anyone can add",
@@ -1384,7 +1397,7 @@ const listsAskedAt = new Map(); // scope -> ms we last sent "/lists"
 const listAskedAt = new Map();  // "<scope>:<list id>" -> ms we asked for it (or last got a part); gone when it's in
 
 let openList = null;            // { chatKey, scope, id } (id null = the new-list form)
-let openBoard = null;           // { chatKey, scope, type, form }, see "Calendar and For Sale"
+let openBoard = null;           // { chatKey, scope, type, form }, see "Calendar and Trade"
 let listSettingsOpen = false;
 
 const listView = $("list-view");
@@ -1874,7 +1887,7 @@ function handleListLine(server, body) {
     return true;
 }
 
-// ----- Lists menu (in room and channel chats) -----
+// ----- Lists menu (in room and channel chats, labelled "Other") -----
 
 function listsMenuItems(chatKey) {
     const scope = knownScope(chatKey);
@@ -1910,7 +1923,7 @@ function listsMenuItems(chatKey) {
     return items;
 }
 
-const LISTS_MENU = { label: "Lists", items: () => listsMenuItems(openChatKey) };
+const LISTS_MENU = { label: "Other", items: () => listsMenuItems(openChatKey) };
 const listsMenuEl = buildMenu(LISTS_MENU, "lists");
 
 // If the Lists menu is showing, redraw it (new lists arrived).
@@ -2196,7 +2209,7 @@ $("list-back").addEventListener("click", () => {
     else openChat(openList.chatKey, { push: false });
 });
 
-// ---------- Calendar and For Sale ----------
+// ---------- Calendar and Trade ----------
 // Two pages in every room and channel, each kept as a shared list ("Shared Lists" in the spec) with
 // extra fields in its items. The list's title says which it is, and it's made when the first item
 // is added. If two people did that at the same time, there are two lists: the page shows both as
@@ -2207,7 +2220,7 @@ const BOARDS = {
     cal: { icon: "📅", label: "Calendar", add: "＋ New event", formTitle: "Event", textLabel: "What",
         placeholder: "e.g. Potluck dinner", empty: "No events yet.", contact: "Contact" },
     // Item: text, date listed (as start), category, price for each, quantity
-    sale: { icon: "🏷", label: "For Sale", add: "＋ Sell something", formTitle: "For sale", textLabel: "What are you selling?",
+    sale: { icon: "🏷", label: "Trade", add: "＋ Sell something", formTitle: "Trade", textLabel: "What are you selling?",
         placeholder: "e.g. Tomato seedlings", empty: "Nothing for sale yet.", contact: "Seller" },
 };
 // The codes are saved in items: don't reuse or change them, only add new ones.
@@ -2550,7 +2563,7 @@ function deleteBoardItem(item) {
 
 // ----- Buttons -----
 
-// In the command bar, next to the Lists menu.
+// In the command bar.
 for (const [type, board] of Object.entries(BOARDS)) {
     const box = el("div", "menu");
     box.dataset.kind = "lists";
@@ -2965,6 +2978,7 @@ function voteMenuItems(chatKey) {
 const VOTE_MENU = { label: "Vote", items: () => voteMenuItems(openChatKey) };
 const voteMenuEl = buildMenu(VOTE_MENU, "lists"); // shown wherever the Lists menu is
 voteMenuEl.classList.add("vote-menu");
+commandBar.appendChild(listsMenuEl); // "Other" goes last
 
 function refreshVoteMenu() {
     if (openMenu === voteMenuEl) fillMenu(VOTE_MENU, voteMenuEl.querySelector(".menu-list"));
